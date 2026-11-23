@@ -1,0 +1,180 @@
+/* 修理完了アプリ  共通ロジック（画面に依存しない部分）
+ * ブラウザでは window.SRCore、Node では module.exports として使える。tools/test_core.js で単体テストする。
+ *
+ * 記録は「足していくだけ」。1件の修理依頼は、次の記録の積み重ねで状態が決まる。
+ *   req    修理依頼（場所・内容・名前は任意）
+ *   accept 受け取り（→ 対応中）
+ *   done   修理完了（→ 修理完了）
+ *   note   メモを足す（状態は変わらない）
+ *   void   取消（依頼そのもの、または 受け取り・修理完了・メモ を取り消す）
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.SRCore = api;
+})(typeof self !== 'undefined' ? self : globalThis, function () {
+  'use strict';
+
+  // ---------- 場所と状態（Excel「修理完了アプリ」シートのとおり） ----------
+  const PLACES = [
+    { key: 'kohai', label: '交配舎', icon: '🐗' },
+    { key: 'bunben', label: '分娩舎', icon: '🐖' },
+    { key: 'rinyu', label: '離乳舎', icon: '🐽' },
+    { key: 'hiiku', label: '肥育舎', icon: '🐷' },
+    { key: 'betto', label: '別棟', icon: '🏠' },
+    { key: 'other', label: 'その他', icon: '📍' },
+  ];
+  const STATUS_KEYS = ['open', 'doing', 'done', 'cancel'];
+  const STATUS_LABEL = { open: '依頼中', doing: '対応中', done: '修理完了', cancel: '取消済み' };
+  /** 名前の選択肢の種類。repair＝修理を受け取る人・修理した人、request＝依頼する人（空なら入力欄だけ） */
+  const NAME_ROLES = [{ key: 'repair', label: '修理を受け取る人' }, { key: 'request', label: '依頼する人' }];
+  const DONE_DAYS = 30;                 // 進捗に「修理完了」を出しておく日数
+  const MAX_DETAIL = 500, MAX_MEMO = 500, MAX_NAME = 50;
+
+  const ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+  const isId = (v) => typeof v === 'string' && ID_RE.test(v);
+  const isInt = (v) => Number.isSafeInteger(v);
+  const isStr = (v, max) => typeof v === 'string' && v.length <= max;
+
+  const placeOf = (k) => PLACES.find((p) => p.key === k) || null;
+  const placeLabel = (k) => { const p = placeOf(k); return p ? p.label : String(k || ''); };
+
+  /** 文字列の指紋（FNV-1a 32bit + 長さ）。送信済み内容と現在値の比較に使う */
+  function fingerprint(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(16).padStart(8, '0') + ':' + str.length;
+  }
+
+  /** 記録ファイル全体を検証。1件でも不正なら全体を拒否する（部分反映しない） */
+  function validateEvents(value) {
+    if (!Array.isArray(value)) throw new Error('記録の形式が不正です（配列ではありません）');
+    const seen = new Set();
+    value.forEach((e, i) => {
+      const bad = (why) => { throw new Error(`記録 ${i + 1}件目が不正です：${why}`); };
+      if (!e || typeof e !== 'object') bad('空');
+      if (!isId(e.id)) bad('ID');
+      if (seen.has(e.id)) bad('ID重複 ' + e.id);
+      if (!isId(e.dev)) bad('端末ID');
+      if (!isInt(e.ts) || e.ts < 0) bad('日時');
+      const name = (need) => { if (need ? !(isStr(e.name, MAX_NAME) && e.name.trim()) : !(e.name == null || isStr(e.name, MAX_NAME))) bad('名前'); };
+      const memo = (need) => { if (need ? !(isStr(e.memo, MAX_MEMO) && e.memo.trim()) : !(e.memo == null || isStr(e.memo, MAX_MEMO))) bad('メモ'); };
+      if (e.type === 'req') {
+        if (!placeOf(e.place)) bad('場所');
+        if (!isStr(e.detail, MAX_DETAIL) || !e.detail.trim()) bad('依頼の内容');
+        name(false);
+      } else if (e.type === 'accept' || e.type === 'done') {
+        if (!isId(e.ref)) bad('依頼の参照先'); name(true); memo(false);
+      } else if (e.type === 'note') {
+        if (!isId(e.ref)) bad('依頼の参照先'); name(false); memo(true);
+      } else if (e.type === 'void') {
+        if (!isId(e.ref)) bad('取消の参照先'); name(false); memo(false);
+      } else bad('種類');
+      seen.add(e.id);
+    });
+    return value;
+  }
+
+  /** 共有設定（名前の選択肢）。欠けている項目は空で補う */
+  function validateShared(value) {
+    const v = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    const bad = (why) => { throw new Error('共有設定が不正です：' + why); };
+    const strList = (a, max, why) => {
+      if (a == null) return [];
+      if (!Array.isArray(a) || a.length > 100) bad(why);
+      const out = []; for (const s of a) { if (!isStr(s, max) || !s.trim()) bad(why); if (!out.includes(s.trim())) out.push(s.trim()); }
+      return out;
+    };
+    const names = {}; const src = v.names && typeof v.names === 'object' ? v.names : {};
+    for (const r of NAME_ROLES) names[r.key] = strList(src[r.key], MAX_NAME, r.label + 'の名前');
+    return { names, updatedAt: v.updatedAt == null ? 0 : (isInt(v.updatedAt) && v.updatedAt >= 0 ? v.updatedAt : bad('更新日時')) };
+  }
+  const emptyShared = () => validateShared({});
+
+  /** 全端末で同じ順になる並べ方（時刻→ID） */
+  const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  function orderEvents(events) { return [...events].sort((a, b) => a.ts - b.ts || cmp(a.id, b.id)); }
+
+  /** 記録の統合（IDで重複排除）。新しい配列と追加件数を返す。元の配列は変更しない */
+  function mergeEvents(local, remote) {
+    const ids = new Set(local.map((e) => e.id));
+    const added = [];
+    for (const e of remote) if (!ids.has(e.id)) { ids.add(e.id); added.push(e); }
+    return { events: added.length ? local.concat(added) : local, added: added.length };
+  }
+
+  /** 取り消された記録のID */
+  function voidedSet(events) { const s = new Set(); for (const e of events) if (e.type === 'void') s.add(e.ref); return s; }
+
+  /**
+   * 記録から「修理依頼の一覧」を組み立てる。全端末で同じ結果になる（時刻→ID の順で読む）。
+   *   status: open（依頼中）／doing（対応中）／done（修理完了）／cancel（取消済み）
+   *   accept・done: 有効な 受け取り・修理完了 のうち、いちばん早いもの（取り消されたものは数えない）
+   *   steps: 有効な 受け取り・メモ・修理完了 を時刻順に
+   */
+  function buildTickets(events) {
+    const ord = orderEvents(events); const voided = voidedSet(events);
+    const map = new Map(); const owner = new Map();
+    for (const e of ord) if (e.type === 'req') map.set(e.id, { id: e.id, req: e, place: e.place, cancel: null, accepts: [], dones: [], notes: [], steps: [], accept: null, done: null, status: 'open', updated: e.ts });
+    for (const e of ord) {
+      if (e.type === 'req' || e.type === 'void') continue;
+      const t = map.get(e.ref); if (!t) continue;               // 依頼がまだ届いていない（別の端末のファイル待ち）
+      owner.set(e.id, t);
+      if (voided.has(e.id)) continue;
+      (e.type === 'accept' ? t.accepts : e.type === 'done' ? t.dones : t.notes).push(e); t.steps.push(e);
+      if (e.ts > t.updated) t.updated = e.ts;
+    }
+    for (const e of ord) {
+      if (e.type !== 'void') continue;
+      const t = map.get(e.ref) || owner.get(e.ref); if (!t) continue;
+      if (map.has(e.ref) && !t.cancel) t.cancel = e;
+      if (e.ts > t.updated) t.updated = e.ts;
+    }
+    for (const t of map.values()) {
+      t.accept = t.accepts[0] || null; t.done = t.dones[0] || null;
+      t.status = t.cancel ? 'cancel' : t.done ? 'done' : t.accept ? 'doing' : 'open';
+    }
+    return [...map.values()];
+  }
+
+  /** 場所ごとの件数。done は最近 DONE_DAYS 日に完了した分だけ */
+  function countsByPlace(tickets, now) {
+    const from = now - DONE_DAYS * 86400e3; const c = {};
+    for (const p of PLACES) c[p.key] = { open: 0, doing: 0, done: 0 };
+    for (const t of tickets) {
+      const x = c[t.place]; if (!x) continue;
+      if (t.status === 'open') x.open++; else if (t.status === 'doing') x.doing++; else if (t.status === 'done' && t.done.ts >= from) x.done++;
+    }
+    return c;
+  }
+
+  // ---------- CSV（1行＝1件の依頼。Excelでそのまま開ける） ----------
+  const CSV_HEAD = ['依頼ID', '状態', '場所', '修理してほしい内容', '依頼した人', '依頼日時', '受け取った人', '受け取り日時', '受け取りメモ', '修理した人', '完了日時', '完了メモ', '完了までの時間(時間)', '途中のメモ', '取消メモ', '端末ID'];
+  const pad = (n) => String(n).padStart(2, '0');
+  function fmtStamp(ts) { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
+  function csvCell(v) {
+    let s = String(v == null ? '' : v);
+    if (/^[=+\-@\t\r]/.test(s) && isNaN(Number(s))) s = "'" + s;      // Excelで式として動かないようにする
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function toRows(events) {
+    return buildTickets(events).sort((a, b) => a.req.ts - b.req.ts || cmp(a.id, b.id)).map((t) => {
+      const a = t.accept, d = t.done;
+      return [t.id, STATUS_LABEL[t.status], placeLabel(t.place), t.req.detail, t.req.name || '', fmtStamp(t.req.ts),
+        a ? a.name : '', a ? fmtStamp(a.ts) : '', a ? a.memo || '' : '', d ? d.name : '', d ? fmtStamp(d.ts) : '', d ? d.memo || '' : '',
+        d ? Math.round((d.ts - t.req.ts) / 360000) / 10 : '',
+        t.notes.map((n) => fmtStamp(n.ts).slice(5, 16) + ' ' + (n.name ? n.name + '：' : '') + n.memo).join(' ／ '),
+        t.cancel ? t.cancel.memo || '' : '', t.req.dev];
+    });
+  }
+  function buildCsv(events) { return '﻿' + [CSV_HEAD].concat(toRows(events)).map((row) => row.map(csvCell).join(',')).join('\r\n') + '\r\n'; }
+
+  /** Dropbox-API-Arg ヘッダ用：非ASCIIを \uXXXX に */
+  const apiArg = (o) => JSON.stringify(o).replace(/[\u007f-￿]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+
+  return { PLACES, STATUS_KEYS, STATUS_LABEL, NAME_ROLES, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
+    placeOf, placeLabel, fingerprint, validateEvents, validateShared, emptyShared,
+    orderEvents, mergeEvents, voidedSet, buildTickets, countsByPlace, toRows, buildCsv, fmtStamp, apiArg, b64url, unb64url };
+});
