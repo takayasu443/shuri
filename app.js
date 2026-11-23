@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.0
+/* 修理完了アプリ  v1.0.1
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -8,15 +8,16 @@
  *   ・名前の選択肢は shared.json（パソコンの tools/shuri_sync.py で更新）。このファイルには名前を書かない
  * - 共通ロジックは core.js（検証・統合・依頼の状態・CSV）。このファイルは画面と保存・同期の制御
  *
+ * v1.0.1（2026-11-24）依頼に「いつまでに」を追加：すぐに（緊急）／○日まで（日にちだけ選ぶ）／時間ができたとき。進捗は急ぎの順に並ぶ
  * v1.0.0（2026-11-23）最初の版。Excel「修理完了アプリ」シートのとおり
  */
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
-  buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf } = C;
+  buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency } = C;
 const LS = { events: 'sr_events', cfg: 'sr_cfg', device: 'sr_device', shared: 'sr_shared', revs: 'sr_revs', sent: 'sr_sent', dismiss: 'sr_dismiss', quarantine: 'sr_quarantine' };
 const HASH_KEY = 'shuri';                       // 招待リンクの目印（#shuri=…）。在庫アプリ（#setup=…）・洗浄アプリ（#senjo=…）と取り違えないよう別の名前
 const DIR = '/records', SHARED_FILE = '/shared.json';
@@ -139,6 +140,15 @@ const fmtTime = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':'
 const dt = (ts) => { const d = new Date(ts); return (d.getFullYear() !== new Date().getFullYear() ? d.getFullYear() + '/' : '') + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + fmtTime(ts); };
 const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
 const MARK = { open: '🆕 依頼中', doing: '🔧 対応中', done: '✅ 修理完了', cancel: '取消済み' };
+/** 「いつまでに」の札。進行中（依頼中・対応中）でなければ色を落とす。古い依頼（指定なし）は何も出さない */
+function prioHtml(t) {
+  const r = t.req; if (!r.prio) return '';
+  const active = t.status === 'open' || t.status === 'doing'; const off = active ? '' : ' off';
+  if (r.prio === 'now') return `<span class="prio p-now${off}">🚨 すぐに（緊急）</span>`;
+  if (r.prio === 'free') return `<span class="prio p-free">🕒 時間ができたとき</span>`;
+  const st = active ? dueState(r, todayStr()) : '';
+  return `<span class="prio p-day ${st}${off}">📅 ${esc(prioLabel(r, todayStr()))}${st === 'over' ? '（期限すぎ）' : st === 'today' ? '（きょう）' : ''}</span>`;
+}
 
 // ---------- 名前（選択肢は共有設定から。リストに無い人は「その他」で入力。前回の名前をこのスマホが覚える） ----------
 const namesOf = (role) => (role && state.shared.names && state.shared.names[role]) || [];
@@ -161,6 +171,7 @@ function rememberName(name) { if (name && name !== state.cfg.lastName) { state.c
 function homeHtml() {
   const n = unsentCount(); const cnt = countsByPlace(derived().tickets, Date.now());
   const tot = PLACES.reduce((a, p) => { a.open += cnt[p.key].open; a.doing += cnt[p.key].doing; return a; }, { open: 0, doing: 0 });
+  const urgent = derived().tickets.filter((t) => t.req.prio === 'now' && (t.status === 'open' || t.status === 'doing')).length;
   return `
   ${storageOK ? '' : '<div class="errmsg">⚠️ このブラウザでは記録を保存できません（プライベートモードなど）。ふつうの画面で開き直してください。</div>'}
   <div class="today">📅 今日は ${dateJa(new Date())}</div>
@@ -177,7 +188,7 @@ function homeHtml() {
   </div>
   <div class="card">
     <h2>📊 いまの修理の状況</h2>
-    <div class="now"><span class="mark open">依頼中<b>${tot.open}</b>件</span><span class="mark doing">対応中<b>${tot.doing}</b>件</span></div>
+    <div class="now"><span class="mark open">依頼中<b>${tot.open}</b>件</span><span class="mark doing">対応中<b>${tot.doing}</b>件</span>${urgent ? `<span class="prio p-now" id="urgent-n">🚨 うち緊急 ${urgent}件</span>` : ''}</div>
     <button class="btn outline" data-act="goto-board">進捗を見る（受け取り・修理完了はこちら）</button>
   </div>`;
 }
@@ -186,7 +197,7 @@ function homeHtml() {
 let D = null;          // 入力中の下書き
 function startEntry(placeKey) {
   if (!placeOf(placeKey)) return;
-  D = Object.assign({ place: placeKey, detail: '', err: '', errSec: '' }, nameState('request'));
+  D = Object.assign({ place: placeKey, detail: '', prio: '', due: '', err: '', errSec: '' }, nameState('request'));
   state.tab = 'form'; render(); window.scrollTo(0, 0);
 }
 function leaveForm() {
@@ -194,8 +205,18 @@ function leaveForm() {
   D = null; state.tab = 'home'; render(); window.scrollTo(0, 0);
 }
 function rerenderKeep() { const y = window.scrollY; render(); window.scrollTo(0, y); }
+/** 「○日まで」の日にちえらび：きょうから先のおよそ1か月ぶんを、曜日をそろえて並べる（月は選ばなくてよい） */
+function dueGridHtml() {
+  const ch = dueChoices(Date.now()); const months = [...new Set(ch.map((c) => c.month))];
+  const head = '日月火水木金土'.split('').map((w) => `<span class="wd">${w}</span>`).join('');
+  return months.map((m) => {
+    const list = ch.filter((c) => c.month === m);
+    return `<div class="calm">${m}月</div><div class="cal">${head}${'<span></span>'.repeat(list[0].wdi)}${list.map((c) => `<button class="pick day ${D.due === c.date ? 'sel' : ''}" data-act="due" data-v="${c.date}">${c.day}${c.offset === 0 ? '<small>きょう</small>' : ''}</button>`).join('')}</div>`;
+  }).join('');
+}
 function formHtml() {
   const e = (k) => (D.errSec === k ? ' err' : '');
+  const p = (k) => (D.prio === k ? 'sel' : '');
   return `
   <div class="card${e('place')}" id="sec-place">
     <h2><span class="num">1</span>場所</h2>
@@ -205,8 +226,17 @@ function formHtml() {
     <h2><span class="num">2</span>修理してほしい内容</h2>
     <textarea class="inp" id="f-detail" data-f="detail" rows="4" maxlength="300" placeholder="どこの・何が・どうなっているか&#10;例：3番の部屋の給水器から水がもれている">${esc(D.detail)}</textarea>
   </div>
+  <div class="card${e('prio')}" id="sec-prio">
+    <h2><span class="num">3</span>いつまでに</h2>
+    <div class="list">
+      <button class="pick ${p('now')}" data-act="prio" data-v="now">🚨 すぐに（緊急）</button>
+      <button class="pick ${p('day')}" data-act="prio" data-v="day">📅 ${D.prio === 'day' && D.due ? esc(prioLabel(D, todayStr())) : '○日まで（日にちをえらぶ）'}</button>
+      ${D.prio === 'day' ? `<div class="duebox" id="duebox"><div class="sublabel">何日までに直してほしいですか</div>${dueGridHtml()}</div>` : ''}
+      <button class="pick ${p('free')}" data-act="prio" data-v="free">🕒 時間ができたとき</button>
+    </div>
+  </div>
   <div class="card" id="sec-name">
-    <h2><span class="num">3</span>名前<span class="opt">書かなくてもOK</span></h2>
+    <h2><span class="num">4</span>名前<span class="opt">書かなくてもOK</span></h2>
     ${nameHtml('request', D, 'f')}
   </div>
   ${D.err ? `<div class="errmsg" id="errmsg">⚠️ ${esc(D.err)}</div>` : ''}
@@ -218,13 +248,16 @@ function saveEntry() {
   const p = placeOf(D.place); const detail = String(D.detail || '').trim(); const name = nameValue(D);
   if (!p) return fail('place', '場所をえらんでください');
   if (!detail) return fail('detail', '修理してほしい内容を書いてください');
-  const ev = { type: 'req', place: p.key, detail }; if (name) ev.name = name;
+  if (!D.prio) return fail('prio', 'いつまでに直してほしいかをえらんでください');
+  if (D.prio === 'day' && !D.due) return fail('prio', '何日までかをえらんでください');
+  if (D.prio === 'day' && D.due < todayStr()) return fail('prio', '日にちをえらび直してください');
+  const ev = { type: 'req', place: p.key, detail, prio: D.prio }; if (D.prio === 'day') ev.due = D.due; if (name) ev.name = name;
   try { addEvents([ev]); }
   catch (e) { console.error(e); toast(SAVE_FAIL_MSG + '（' + e.message + '）', 6000); return; }
   rememberName(name);
   D = null; state.tab = 'home'; render(); window.scrollTo(0, 0);
   openSheet(`<h2>✅ 修理を依頼しました</h2>
-    <div class="tksum"><b>${p.icon} ${p.label}</b><br>${esc(detail)}</div>
+    <div class="tksum"><b>${p.icon} ${p.label}</b>　${prioHtml({ req: ev, status: 'open' })}<br>${esc(detail)}</div>
     <p class="note" style="margin-top:10px">受け取られると「対応中」、直ると「修理完了」のマークが「進捗」に出ます。</p>
     <button class="btn green" data-act="send">📤 いま送信する</button>
     <div class="signal">📶 電波が届いていれば自動で送られます</div>
@@ -243,7 +276,7 @@ function ticketHtml(t, unsent, actions = true) {
   const main = t.status === 'open' ? `<button class="btn accept" data-act="accept" data-id="${id}">🔧 修理依頼を受け取る</button>`
     : t.status === 'doing' ? `<button class="btn green" data-act="done" data-id="${id}">✅ 修理完了にする</button>` : '';
   return `<div class="tk ${t.status}" data-tk="${id}">
-    <div class="top"><span class="mark ${t.status}">${MARK[t.status]}</span><span class="pl">${p.icon} ${p.label}</span><span class="dt">${dt(t.req.ts)} 依頼</span>${un(t.req)}</div>
+    <div class="top"><span class="mark ${t.status}">${MARK[t.status]}</span><span class="pl">${p.icon} ${p.label}</span>${prioHtml(t)}<span class="dt">${dt(t.req.ts)} 依頼</span>${un(t.req)}</div>
     <div class="detail">${esc(t.req.detail)}</div>
     ${t.req.name ? `<div class="meta">依頼した人：${esc(t.req.name)}</div>` : ''}
     ${steps}
@@ -292,7 +325,7 @@ function renderAct() {
   const p = placeOf(t.place); const keep = S; const body = $('#sheet .sheet-body'); const y = sheetOpen() ? body.scrollTop : 0;
   const opt = '<span class="opt">書かなくてもOK</span>';
   openSheet(`<h2>${a.title}</h2>
-    <div class="tksum"><b>${p.icon} ${p.label}</b>　<span class="dt">${dt(t.req.ts)} 依頼</span><br>${esc(t.req.detail)}</div>
+    <div class="tksum"><b>${p.icon} ${p.label}</b>　${prioHtml(t)} <span class="dt">${dt(t.req.ts)} 依頼</span><br>${esc(t.req.detail)}</div>
     ${a.noName ? '' : `<div class="sublabel">${a.nameLabel}${a.nameReq ? '' : opt}</div>${nameHtml(a.role, S, 'a')}`}
     <div class="sublabel">${a.memoLabel || 'メモ'}${a.memoReq ? '' : opt}</div>
     <textarea class="inp" id="a-memo" data-f="memo" rows="3" maxlength="300" placeholder="${esc(a.memoPh)}">${esc(S.memo)}</textarea>
@@ -323,8 +356,9 @@ function boardHtml() {
   const { tickets } = derived(); const now = Date.now(); const cnt = countsByPlace(tickets, now); const unsent = unsentIds();
   const f = placeOf(state.boardPlace) ? state.boardPlace : ''; const from = now - DONE_DAYS * 86400e3; const SHOW_DONE = 20;
   const list = tickets.filter((t) => !f || t.place === f);
-  const open = list.filter((t) => t.status === 'open').sort((a, b) => b.req.ts - a.req.ts);
-  const doing = list.filter((t) => t.status === 'doing').sort((a, b) => b.accept.ts - a.accept.ts);
+  // 依頼中・対応中は急ぎの順（すぐに → ○日まで（早い日から）→ 指定なし → 時間ができたとき）。同じなら新しい順
+  const open = list.filter((t) => t.status === 'open').sort((a, b) => cmpUrgency(a, b) || b.req.ts - a.req.ts);
+  const doing = list.filter((t) => t.status === 'doing').sort((a, b) => cmpUrgency(a, b) || b.accept.ts - a.accept.ts);
   const done = list.filter((t) => t.status === 'done' && t.done.ts >= from).sort((a, b) => b.done.ts - a.done.ts);
   const c = (k, label, n) => `<span class="c ${n ? k : 'zero'}">${label}<b>${n}</b></span>`;
   const sec = (key, arr, sub, empty, more = '') => `<div class="card" id="sec-${key}">
@@ -336,6 +370,7 @@ function boardHtml() {
       ${c('open', '依頼中', cnt[p.key].open)}${c('doing', '対応中', cnt[p.key].doing)}${c('done', '完了', cnt[p.key].done)}</button>`).join('')}</div>
     ${f ? '<button class="pick sub" data-act="board" data-place="">すべての場所を表示する</button>' : ''}
     <p class="note" style="margin-top:10px">場所を押すと、その場所の依頼だけを表示します。完了は最近${DONE_DAYS}日の件数です。<br>
+    依頼中・対応中は、急ぎのものが上に並びます。<br>
     ${connected() ? '全員の依頼が自動で集まります（右上の ⟳ で今すぐ更新）。' : '※まだ共有されていないので、この端末で入力した分だけが表示されます。'}</p>
   </div>
   ${sec('open', open, 'まだ受け取られていない依頼', '依頼中のものはありません。')}
@@ -461,6 +496,8 @@ const ACT = {
   leave: () => leaveForm(),
   save: () => saveEntry(),
   place: (d) => { D.place = d.v; D.err = ''; D.errSec = ''; rerenderKeep(); },
+  prio: (d) => { D.prio = d.v; if (d.v !== 'day') D.due = ''; D.err = ''; D.errSec = ''; rerenderKeep(); if (d.v === 'day') { const el = document.getElementById('duebox'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' }); } },
+  due: (d) => { D.prio = 'day'; D.due = d.v; D.err = ''; D.errSec = ''; rerenderKeep(); },
   name: (d, el) => { const st = nameTarget(el); if (!st) return; st.sel = !st.otherOn && st.sel === d.nm ? '' : d.nm; st.otherOn = false; redrawName(st); },
   'name-other': (d, el) => { const st = nameTarget(el); if (!st) return; st.otherOn = !st.otherOn; st.sel = ''; redrawName(st, st.otherOn ? (st === D ? 'f-other' : 'a-other') : ''); },
   ticket: (d) => showTicket(d.id),
@@ -541,7 +578,9 @@ function updateHeader() {
   // ホームの「未送信 n件」は入力の邪魔にならないので、その場で数字だけ直す
   const un = $('#unsent-n'); if (un && state.tab === 'home') { un.textContent = n; const btn = $('#send-btn'); if (btn) btn.disabled = !n; const card = un.closest('.send-card'); if (card) card.classList.toggle('has', !!n); }
 }
-$('#sync-btn').onclick = () => { if (!connected()) { if (state.tab === 'form') return; state.tab = 'settings'; render(); toast('招待リンクで接続すると全員で共有できます'); } else syncNow(true); };
+/** アプリの新しい版が出ていないかを確かめる（出ていれば画面上に「更新」が出る） */
+const checkAppUpdate = () => { try { if (navigator.serviceWorker) navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => { }); } catch (e) { } };
+$('#sync-btn').onclick = () => { if (!connected()) { if (state.tab === 'form') return; state.tab = 'settings'; render(); toast('招待リンクで接続すると全員で共有できます'); } else { syncNow(true); checkAppUpdate(); } };
 
 // ---------- バナー（LINE内ブラウザ／インストール／更新） ----------
 function showBanner(html, cls = '') { const b = $('#banner'); b.className = 'banner ' + cls; b.innerHTML = html; }
@@ -646,7 +685,7 @@ async function syncNow(manual, quiet) {
   if (navigator.onLine === false) { setSync('off'); return false; }
   const firstSync = !state.sync.last;             // 開いた直後の取り込みでは「新しい依頼が届きました」を出さない
   state.sync.busy = true; setSync('busy');
-  const errors = []; let got = 0, newReq = 0, sharedChanged = false;
+  const errors = []; let got = 0, newReq = 0, newUrgent = 0, sharedChanged = false;
   try {
     const base = basePath();
     reloadEventsFromStorage();
@@ -661,7 +700,8 @@ async function syncNow(manual, quiet) {
         const m = mergeEvents(state.events, arr);
         if (m.added) {                                                    // 保存できてから反映
           validateEvents(m.events); writeLS(LS.events, m.events); state.events = m.events; got += m.added;
-          newReq += m.events.slice(before).filter((e) => e.type === 'req' && e.dev !== deviceId).length;
+          const fresh = m.events.slice(before).filter((e) => e.type === 'req' && e.dev !== deviceId);
+          newReq += fresh.length; newUrgent += fresh.filter((e) => e.prio === 'now').length;
         }
         const nextRevs = Object.assign({}, state.revs, { [f.path_lower]: dl.rev }); writeLS(LS.revs, nextRevs); state.revs = nextRevs;
       } catch (e) { if (e instanceof NetError) throw e; errors.push(`${f.name}: ${e.message}`); }
@@ -693,7 +733,7 @@ async function syncNow(manual, quiet) {
     else if (eventsPending()) { setSync('pending'); scheduleSync(); }
     else setSync('ok');
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);
-    else if (!manual && newReq && !firstSync) toast(`🔧 新しい修理依頼が ${newReq}件 届きました`, 4000);
+    else if (!manual && newReq && !firstSync) toast(newUrgent ? `🚨 緊急の修理依頼が ${newUrgent}件 届きました${newReq > newUrgent ? `（ほか ${newReq - newUrgent}件）` : ''}` : `🔧 新しい修理依頼が ${newReq}件 届きました`, newUrgent ? 6000 : 4000);
     if (got || sharedChanged) refreshView();        // 変化があったときだけ描き直す（入力中は邪魔しない）
     return errors.length === 0 && state.sync.status === 'ok';
   } catch (e) {

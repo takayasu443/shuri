@@ -2,7 +2,7 @@
  * ブラウザでは window.SRCore、Node では module.exports として使える。tools/test_core.js で単体テストする。
  *
  * 記録は「足していくだけ」。1件の修理依頼は、次の記録の積み重ねで状態が決まる。
- *   req    修理依頼（場所・内容・名前は任意）
+ *   req    修理依頼（場所・内容・いつまでに。名前は任意）
  *   accept 受け取り（→ 対応中）
  *   done   修理完了（→ 修理完了）
  *   note   メモを足す（状態は変わらない）
@@ -39,6 +39,48 @@
   const placeOf = (k) => PLACES.find((p) => p.key === k) || null;
   const placeLabel = (k) => { const p = placeOf(k); return p ? p.label : String(k || ''); };
 
+  // ---------- いつまでに（v1.0.1 で追加。それより前の依頼・古い版のスマホからの依頼には無い） ----------
+  /** prio: now＝すぐに（緊急）／day＝○日まで（due に YYYY-MM-DD。画面では日にちだけ選ぶ）／free＝時間ができたとき */
+  const PRIOS = [{ key: 'now', label: 'すぐに（緊急）', csv: 'すぐに（緊急）' }, { key: 'day', label: '○日まで', csv: '日にち指定' }, { key: 'free', label: '時間ができたとき', csv: '時間ができたとき' }];
+  const prioOf = (k) => PRIOS.find((p) => p.key === k) || null;
+  const pad = (n) => String(n).padStart(2, '0');
+  const ymd = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  function dateOK(s) {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const d = new Date(s + 'T00:00:00Z'); return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+  }
+  /**
+   * 「○日まで」で選べる日：きょうから、同じ日にちがもう一度出てくる手前まで（およそ1か月ぶん）。
+   * 日にちの数字が1回ずつしか出ないので、日にちを選ぶだけで月が決まる。
+   */
+  function dueChoices(now) {
+    const out = []; const base = new Date(now); const seen = new Set();
+    for (let i = 0; i < 31; i++) {
+      const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + i);
+      if (seen.has(d.getDate())) break;
+      seen.add(d.getDate());
+      out.push({ date: ymd(d), day: d.getDate(), month: d.getMonth() + 1, wdi: d.getDay(), wd: '日月火水木金土'[d.getDay()], offset: i });
+    }
+    return out;
+  }
+  /** 依頼の「いつまでに」の表示。例: すぐに（緊急）／28日まで（今月でないときは 12/3まで）／時間ができたとき。無ければ '' */
+  function prioLabel(req, today) {
+    if (!req || !req.prio) return '';
+    if (req.prio !== 'day') { const p = prioOf(req.prio); return p ? p.label : ''; }
+    const other = !!today && req.due.slice(0, 7) !== today.slice(0, 7);
+    return other ? (+req.due.slice(5, 7)) + '/' + (+req.due.slice(8)) + 'まで' : (+req.due.slice(8)) + '日まで';
+  }
+  /** 期限の状態（○日まで のときだけ）：over＝過ぎた／today＝きょうまで／''。today は YYYY-MM-DD */
+  function dueState(req, today) { if (!req || req.prio !== 'day') return ''; return req.due < today ? 'over' : req.due === today ? 'today' : ''; }
+  /** 急ぎの順：すぐに（緊急）→ ○日まで（早い日から）→ 指定なし（古い版の依頼）→ 時間ができたとき。同じなら 0 */
+  const PRIO_RANK = { now: 0, day: 1, free: 3 };
+  const prioRank = (req) => (req && Object.prototype.hasOwnProperty.call(PRIO_RANK, req.prio) ? PRIO_RANK[req.prio] : 2);
+  function cmpUrgency(a, b) {
+    const ra = prioRank(a.req), rb = prioRank(b.req);
+    if (ra !== rb) return ra - rb;
+    return ra === 1 && a.req.due !== b.req.due ? (a.req.due < b.req.due ? -1 : 1) : 0;
+  }
+
   /** 文字列の指紋（FNV-1a 32bit + 長さ）。送信済み内容と現在値の比較に使う */
   function fingerprint(str) {
     let h = 0x811c9dc5;
@@ -63,6 +105,8 @@
         if (!placeOf(e.place)) bad('場所');
         if (!isStr(e.detail, MAX_DETAIL) || !e.detail.trim()) bad('依頼の内容');
         name(false);
+        if (e.prio != null && !prioOf(e.prio)) bad('いつまでに');
+        if (e.prio === 'day' ? !dateOK(e.due) : e.due != null) bad('期限');
       } else if (e.type === 'accept' || e.type === 'done') {
         if (!isId(e.ref)) bad('依頼の参照先'); name(true); memo(false);
       } else if (e.type === 'note') {
@@ -149,8 +193,7 @@
   }
 
   // ---------- CSV（1行＝1件の依頼。Excelでそのまま開ける） ----------
-  const CSV_HEAD = ['依頼ID', '状態', '場所', '修理してほしい内容', '依頼した人', '依頼日時', '受け取った人', '受け取り日時', '受け取りメモ', '修理した人', '完了日時', '完了メモ', '完了までの時間(時間)', '途中のメモ', '取消メモ', '端末ID'];
-  const pad = (n) => String(n).padStart(2, '0');
+  const CSV_HEAD = ['依頼ID', '状態', '場所', '修理してほしい内容', 'いつまでに', '期限', '依頼した人', '依頼日時', '受け取った人', '受け取り日時', '受け取りメモ', '修理した人', '完了日時', '完了メモ', '完了までの時間(時間)', '途中のメモ', '取消メモ', '端末ID'];
   function fmtStamp(ts) { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
   function csvCell(v) {
     let s = String(v == null ? '' : v);
@@ -159,8 +202,8 @@
   }
   function toRows(events) {
     return buildTickets(events).sort((a, b) => a.req.ts - b.req.ts || cmp(a.id, b.id)).map((t) => {
-      const a = t.accept, d = t.done;
-      return [t.id, STATUS_LABEL[t.status], placeLabel(t.place), t.req.detail, t.req.name || '', fmtStamp(t.req.ts),
+      const a = t.accept, d = t.done; const pr = prioOf(t.req.prio);
+      return [t.id, STATUS_LABEL[t.status], placeLabel(t.place), t.req.detail, pr ? pr.csv : '', t.req.prio === 'day' ? t.req.due : '', t.req.name || '', fmtStamp(t.req.ts),
         a ? a.name : '', a ? fmtStamp(a.ts) : '', a ? a.memo || '' : '', d ? d.name : '', d ? fmtStamp(d.ts) : '', d ? d.memo || '' : '',
         d ? Math.round((d.ts - t.req.ts) / 360000) / 10 : '',
         t.notes.map((n) => fmtStamp(n.ts).slice(5, 16) + ' ' + (n.name ? n.name + '：' : '') + n.memo).join(' ／ '),
@@ -174,7 +217,7 @@
   const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 
-  return { PLACES, STATUS_KEYS, STATUS_LABEL, NAME_ROLES, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
-    placeOf, placeLabel, fingerprint, validateEvents, validateShared, emptyShared,
+  return { PLACES, STATUS_KEYS, STATUS_LABEL, NAME_ROLES, PRIOS, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
+    placeOf, placeLabel, prioOf, dateOK, ymd, dueChoices, prioLabel, dueState, prioRank, cmpUrgency, fingerprint, validateEvents, validateShared, emptyShared,
     orderEvents, mergeEvents, voidedSet, buildTickets, countsByPlace, toRows, buildCsv, fmtStamp, apiArg, b64url, unb64url };
 });
