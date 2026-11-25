@@ -3,6 +3,7 @@
   --primary:#c2410c; --primary-bg:#fff1e6;
   --blue:#1565c0; --blue-bg:#e3f2fd; --green:#2e7d32; --green-bg:#e8f5e9; --orange:#ef6c00; --orange-bg:#fff3e0;
   --danger:#c62828; --danger-bg:#ffebee; --warn:#f08c00;
+  --temp:#9a5b00; --temp-bg:#fff6dd; --closed:#6d5d3b; --closed-bg:#f1ede4;
   --tabs-h:64px;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -58,6 +59,9 @@ h2 .opt,.sublabel .opt{font-size:12px;font-weight:normal;color:var(--muted);marg
 .mark.doing{background:var(--blue-bg);color:var(--blue);border-color:#90caf9}
 .mark.done{background:var(--green-bg);color:var(--green);border-color:#a5d6a7}
 .mark.cancel{background:#eceff1;color:var(--muted);border-color:var(--line)}
+/* 応急処置終了（不完全）＝黄土色、一旦終了（不完全のまま）＝くすんだ茶色 */
+.mark.temp{background:var(--temp-bg);color:var(--temp);border-color:#f5c26b}
+.mark.closed{background:var(--closed-bg);color:var(--closed);border-color:#cfc5ad}
 
 /* 場所ボタン（依頼の入口） */
 .place-btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -106,6 +110,9 @@ textarea.inp{resize:vertical;line-height:1.5}
 .btn{border:none;border-radius:12px;padding:15px 16px;font-weight:700;font-size:17px;background:var(--primary);color:#fff;width:100%;display:block;margin-top:10px}
 .btn.green{background:var(--green)}
 .btn.accept{background:var(--blue)}
+.btn.temp{background:var(--temp)}
+.btn.closed{background:var(--closed)}
+.btn small{display:block;font-size:12px;font-weight:normal;line-height:1.2}
 .btn.secondary{background:#eceff1;color:var(--text)}
 .btn.secondary.red{color:var(--danger)}
 .btn.outline{background:#fff;color:var(--primary);border:2px solid var(--primary)}
@@ -129,6 +136,7 @@ textarea.inp{resize:vertical;line-height:1.5}
 .pcell .c b{font-size:15px}
 .pcell .c.open{background:var(--danger-bg);color:var(--danger)}
 .pcell .c.doing{background:var(--blue-bg);color:var(--blue)}
+.pcell .c.temp{background:var(--temp-bg);color:var(--temp)}
 .pcell .c.done{background:var(--green-bg);color:var(--green)}
 .pcell .c.zero{background:#f1f3f5;color:#90a4ae}
 .filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
@@ -139,6 +147,8 @@ textarea.inp{resize:vertical;line-height:1.5}
 .tk:last-child{margin-bottom:0}
 .tk.open{border-left-color:var(--danger)}
 .tk.doing{border-left-color:var(--blue)}
+.tk.temp{border-left-color:#e0a030}
+.tk.closed{border-left-color:#a8997a}
 .tk.done{border-left-color:var(--green)}
 .tk.cancel{opacity:.6}
 .tk .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
@@ -148,12 +158,21 @@ textarea.inp{resize:vertical;line-height:1.5}
 .dt{font-size:12px;color:var(--muted);font-weight:normal}
 .step{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:14px;line-height:1.5}
 .step.doing{background:var(--blue-bg)}
+.step.temp{background:var(--temp-bg)}
+.step.closed{background:var(--closed-bg)}
 .step.done{background:var(--green-bg)}
 .step.note{background:#f6f8fa}
 .step.cancel{background:#eceff1}
+.step.newer{background:#e7f1ff;border:1px solid #b6d4fe;color:#0d3c78}
 .step .mm{margin-top:2px;white-space:pre-wrap;word-break:break-word}
 .tk .acts{display:flex;gap:8px;margin-top:10px;align-items:stretch}
 .tk .acts .btn{margin-top:0;flex:1;padding:13px 8px;font-size:16px}
+/* ボタンが2つ並ぶとき（修理完了／応急処置終了 など）は、2つを横に並べ、「メモ・取消」は下の段に */
+.tk .acts.two{flex-wrap:wrap}
+.tk .acts.two .btn{flex:1 1 40%;padding:10px 4px;font-size:15px;min-height:56px}
+.tk .acts.two .sbtn{flex:1 1 100%;padding:7px 12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chip{border:1px solid #f5c26b;background:var(--temp-bg);color:var(--temp);border-radius:20px;padding:7px 12px;font-size:14px;font-weight:bold}
 .tagb{display:inline-block;border-radius:20px;padding:2px 10px;font-size:12px;font-weight:bold}
 .tagb.un{background:var(--orange-bg);color:#a84300}
 .sbtn{border:1px solid var(--line);background:#fff;border-radius:8px;padding:9px 12px;font-size:14px;white-space:nowrap}

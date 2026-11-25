@@ -4,9 +4,11 @@
  * 記録は「足していくだけ」。1件の修理依頼は、次の記録の積み重ねで状態が決まる。
  *   req    修理依頼（場所・内容・いつまでに。名前は任意）
  *   accept 受け取り（→ 対応中）
+ *   temp   応急処置終了・不完全（→ 応急処置終了）。とりあえず使えるが、パーツ待ちなどで直しきっていない（v1.0.2 で追加）
  *   done   修理完了（→ 修理完了）
+ *   close  不完全のまま一旦終了（→ 一旦終了）。応急処置のまま、この依頼は終わりにする（v1.0.2 で追加）
  *   note   メモを足す（状態は変わらない）
- *   void   取消（依頼そのもの、または 受け取り・修理完了・メモ を取り消す）
+ *   void   取消（依頼そのもの、または 受け取り・応急処置終了・修理完了・一旦終了・メモ を取り消す）
  */
 (function (root, factory) {
   const api = factory();
@@ -24,8 +26,13 @@
     { key: 'betto', label: '別棟', icon: '🏠' },
     { key: 'other', label: 'その他', icon: '📍' },
   ];
-  const STATUS_KEYS = ['open', 'doing', 'done', 'cancel'];
-  const STATUS_LABEL = { open: '依頼中', doing: '対応中', done: '修理完了', cancel: '取消済み' };
+  /** 状態：依頼中 → 対応中 →（応急処置終了）→ 修理完了。応急処置のまま終わりにするのが「一旦終了（不完全）」 */
+  const STATUS_KEYS = ['open', 'doing', 'temp', 'done', 'closed', 'cancel'];
+  const STATUS_LABEL = { open: '依頼中', doing: '対応中', temp: '応急処置終了', done: '修理完了', closed: '一旦終了（不完全）', cancel: '取消済み' };
+  /** 状態を変える記録の種類（名前は必須・メモは任意）と、その置き場所 */
+  const STEP_LIST = { accept: 'accepts', temp: 'temps', done: 'dones', close: 'closes' };
+  /** あとの版で足されるかもしれない記録の種類の名前（英小文字で始まる短い名前）。v1.0.2 から、知らない種類でも同期をエラーにしない */
+  const UNKNOWN_TYPE_RE = /^[a-z][a-z0-9_]{0,19}$/;
   /** 名前の選択肢の種類。repair＝修理を受け取る人・修理した人、request＝依頼する人（空なら入力欄だけ） */
   const NAME_ROLES = [{ key: 'repair', label: '修理を受け取る人' }, { key: 'request', label: '依頼する人' }];
   const DONE_DAYS = 30;                 // 進捗に「修理完了」を出しておく日数
@@ -107,12 +114,15 @@
         name(false);
         if (e.prio != null && !prioOf(e.prio)) bad('いつまでに');
         if (e.prio === 'day' ? !dateOK(e.due) : e.due != null) bad('期限');
-      } else if (e.type === 'accept' || e.type === 'done') {
+      } else if (Object.prototype.hasOwnProperty.call(STEP_LIST, e.type)) {
         if (!isId(e.ref)) bad('依頼の参照先'); name(true); memo(false);
       } else if (e.type === 'note') {
         if (!isId(e.ref)) bad('依頼の参照先'); name(false); memo(true);
       } else if (e.type === 'void') {
         if (!isId(e.ref)) bad('取消の参照先'); name(false); memo(false);
+      } else if (typeof e.type === 'string' && UNKNOWN_TYPE_RE.test(e.type)) {
+        // この版が知らない種類＝あとの版で足された記録。エラーにせず持っておき、状態には使わない（画面で「更新してください」と知らせる）
+        if (e.ref != null && !isId(e.ref)) bad('参照先');
       } else bad('種類');
       seen.add(e.id);
     });
@@ -152,20 +162,25 @@
 
   /**
    * 記録から「修理依頼の一覧」を組み立てる。全端末で同じ結果になる（時刻→ID の順で読む）。
-   *   status: open（依頼中）／doing（対応中）／done（修理完了）／cancel（取消済み）
-   *   accept・done: 有効な 受け取り・修理完了 のうち、いちばん早いもの（取り消されたものは数えない）
-   *   steps: 有効な 受け取り・メモ・修理完了 を時刻順に
+   *   status: open（依頼中）／doing（対応中）／temp（応急処置終了）／done（修理完了）／closed（一旦終了・不完全）／cancel（取消済み）
+   *           強い順に 取消 ＞ 修理完了 ＞ 一旦終了 ＞ 応急処置終了 ＞ 対応中 ＞ 依頼中
+   *   accept・temp・done・close: それぞれ有効な記録のうち、いちばん早いもの（取り消されたものは数えない）
+   *   steps: 有効な 受け取り・応急処置終了・メモ・修理完了・一旦終了 を時刻順に
+   *   finished: 修理完了 または 一旦終了 になった記録（進捗の「最近○日」の判定に使う）
+   *   unknown: この版が知らない種類の記録の数（あとの版で足されたもの。0 でなければ「アプリを更新してください」と出す）
    */
   function buildTickets(events) {
     const ord = orderEvents(events); const voided = voidedSet(events);
     const map = new Map(); const owner = new Map();
-    for (const e of ord) if (e.type === 'req') map.set(e.id, { id: e.id, req: e, place: e.place, cancel: null, accepts: [], dones: [], notes: [], steps: [], accept: null, done: null, status: 'open', updated: e.ts });
+    for (const e of ord) if (e.type === 'req') map.set(e.id, { id: e.id, req: e, place: e.place, cancel: null, accepts: [], temps: [], dones: [], closes: [], notes: [], steps: [], accept: null, temp: null, done: null, close: null, finished: null, unknown: 0, status: 'open', updated: e.ts });
     for (const e of ord) {
       if (e.type === 'req' || e.type === 'void') continue;
       const t = map.get(e.ref); if (!t) continue;               // 依頼がまだ届いていない（別の端末のファイル待ち）
       owner.set(e.id, t);
       if (voided.has(e.id)) continue;
-      (e.type === 'accept' ? t.accepts : e.type === 'done' ? t.dones : t.notes).push(e); t.steps.push(e);
+      const list = e.type === 'note' ? 'notes' : STEP_LIST[e.type];
+      if (!list) { t.unknown++; continue; }                    // この版が知らない種類（あとの版の記録）。状態には使わない
+      t[list].push(e); t.steps.push(e);
       if (e.ts > t.updated) t.updated = e.ts;
     }
     for (const e of ord) {
@@ -175,25 +190,28 @@
       if (e.ts > t.updated) t.updated = e.ts;
     }
     for (const t of map.values()) {
-      t.accept = t.accepts[0] || null; t.done = t.dones[0] || null;
-      t.status = t.cancel ? 'cancel' : t.done ? 'done' : t.accept ? 'doing' : 'open';
+      t.accept = t.accepts[0] || null; t.temp = t.temps[0] || null; t.done = t.dones[0] || null; t.close = t.closes[0] || null;
+      t.status = t.cancel ? 'cancel' : t.done ? 'done' : t.close ? 'closed' : t.temp ? 'temp' : t.accept ? 'doing' : 'open';
+      t.finished = t.status === 'done' ? t.done : t.status === 'closed' ? t.close : null;
     }
     return [...map.values()];
   }
 
-  /** 場所ごとの件数。done は最近 DONE_DAYS 日に完了した分だけ */
+  /** 場所ごとの件数。done は最近 DONE_DAYS 日に終わった分（修理完了＋一旦終了）だけ */
   function countsByPlace(tickets, now) {
     const from = now - DONE_DAYS * 86400e3; const c = {};
-    for (const p of PLACES) c[p.key] = { open: 0, doing: 0, done: 0 };
+    for (const p of PLACES) c[p.key] = { open: 0, doing: 0, temp: 0, done: 0 };
     for (const t of tickets) {
       const x = c[t.place]; if (!x) continue;
-      if (t.status === 'open') x.open++; else if (t.status === 'doing') x.doing++; else if (t.status === 'done' && t.done.ts >= from) x.done++;
+      if (t.status === 'open') x.open++; else if (t.status === 'doing') x.doing++; else if (t.status === 'temp') x.temp++;
+      else if (t.finished && t.finished.ts >= from) x.done++;
     }
     return c;
   }
 
   // ---------- CSV（1行＝1件の依頼。Excelでそのまま開ける） ----------
-  const CSV_HEAD = ['依頼ID', '状態', '場所', '修理してほしい内容', 'いつまでに', '期限', '依頼した人', '依頼日時', '受け取った人', '受け取り日時', '受け取りメモ', '修理した人', '完了日時', '完了メモ', '完了までの時間(時間)', '途中のメモ', '取消メモ', '端末ID'];
+  const CSV_HEAD = ['依頼ID', '状態', '場所', '修理してほしい内容', 'いつまでに', '期限', '依頼した人', '依頼日時', '受け取った人', '受け取り日時', '受け取りメモ',
+    '応急処置した人', '応急処置日時', '応急処置メモ', '修理した人', '完了日時', '完了メモ', '一旦終了にした人', '一旦終了日時', '一旦終了メモ', '完了までの時間(時間)', '途中のメモ', '取消メモ', '端末ID'];
   function fmtStamp(ts) { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; }
   function csvCell(v) {
     let s = String(v == null ? '' : v);
@@ -202,9 +220,10 @@
   }
   function toRows(events) {
     return buildTickets(events).sort((a, b) => a.req.ts - b.req.ts || cmp(a.id, b.id)).map((t) => {
-      const a = t.accept, d = t.done; const pr = prioOf(t.req.prio);
+      const d = t.done; const pr = prioOf(t.req.prio);
+      const who = (e) => (e ? [e.name, fmtStamp(e.ts), e.memo || ''] : ['', '', '']);
       return [t.id, STATUS_LABEL[t.status], placeLabel(t.place), t.req.detail, pr ? pr.csv : '', t.req.prio === 'day' ? t.req.due : '', t.req.name || '', fmtStamp(t.req.ts),
-        a ? a.name : '', a ? fmtStamp(a.ts) : '', a ? a.memo || '' : '', d ? d.name : '', d ? fmtStamp(d.ts) : '', d ? d.memo || '' : '',
+        ...who(t.accept), ...who(t.temp), ...who(d), ...who(t.close),
         d ? Math.round((d.ts - t.req.ts) / 360000) / 10 : '',
         t.notes.map((n) => fmtStamp(n.ts).slice(5, 16) + ' ' + (n.name ? n.name + '：' : '') + n.memo).join(' ／ '),
         t.cancel ? t.cancel.memo || '' : '', t.req.dev];
@@ -217,7 +236,7 @@
   const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 
-  return { PLACES, STATUS_KEYS, STATUS_LABEL, NAME_ROLES, PRIOS, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
+  return { PLACES, STATUS_KEYS, STATUS_LABEL, STEP_LIST, NAME_ROLES, PRIOS, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
     placeOf, placeLabel, prioOf, dateOK, ymd, dueChoices, prioLabel, dueState, prioRank, cmpUrgency, fingerprint, validateEvents, validateShared, emptyShared,
     orderEvents, mergeEvents, voidedSet, buildTickets, countsByPlace, toRows, buildCsv, fmtStamp, apiArg, b64url, unb64url };
 });

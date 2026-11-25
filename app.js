@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.1
+/* 修理完了アプリ  v1.0.2
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -8,13 +8,14 @@
  *   ・名前の選択肢は shared.json（パソコンの tools/shuri_sync.py で更新）。このファイルには名前を書かない
  * - 共通ロジックは core.js（検証・統合・依頼の状態・CSV）。このファイルは画面と保存・同期の制御
  *
+ * v1.0.2（2026-11-25）対応中と修理完了の間に「応急処置終了（不完全）」を追加。そこから「修理完了」か「一旦終了（不完全のまま）」を押す
  * v1.0.1（2026-11-24）依頼に「いつまでに」を追加：すぐに（緊急）／○日まで（日にちだけ選ぶ）／時間ができたとき。進捗は急ぎの順に並ぶ
  * v1.0.0（2026-11-23）最初の版。Excel「修理完了アプリ」シートのとおり
  */
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
   buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency } = C;
@@ -139,7 +140,7 @@ const fmtTime = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':'
 /** 例: 11/23 09:15（年が違うときは 2025/12/30 09:15） */
 const dt = (ts) => { const d = new Date(ts); return (d.getFullYear() !== new Date().getFullYear() ? d.getFullYear() + '/' : '') + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + fmtTime(ts); };
 const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
-const MARK = { open: '🆕 依頼中', doing: '🔧 対応中', done: '✅ 修理完了', cancel: '取消済み' };
+const MARK = { open: '🆕 依頼中', doing: '🔧 対応中', temp: '△ 応急処置終了', done: '✅ 修理完了', closed: '△ 一旦終了（不完全）', cancel: '取消済み' };
 /** 「いつまでに」の札。進行中（依頼中・対応中）でなければ色を落とす。古い依頼（指定なし）は何も出さない */
 function prioHtml(t) {
   const r = t.req; if (!r.prio) return '';
@@ -170,7 +171,7 @@ function rememberName(name) { if (name && name !== state.cfg.lastName) { state.c
 // ---------- タブ：依頼（ホーム） ----------
 function homeHtml() {
   const n = unsentCount(); const cnt = countsByPlace(derived().tickets, Date.now());
-  const tot = PLACES.reduce((a, p) => { a.open += cnt[p.key].open; a.doing += cnt[p.key].doing; return a; }, { open: 0, doing: 0 });
+  const tot = PLACES.reduce((a, p) => { a.open += cnt[p.key].open; a.doing += cnt[p.key].doing; a.temp += cnt[p.key].temp; return a; }, { open: 0, doing: 0, temp: 0 });
   const urgent = derived().tickets.filter((t) => t.req.prio === 'now' && (t.status === 'open' || t.status === 'doing')).length;
   return `
   ${storageOK ? '' : '<div class="errmsg">⚠️ このブラウザでは記録を保存できません（プライベートモードなど）。ふつうの画面で開き直してください。</div>'}
@@ -178,7 +179,7 @@ function homeHtml() {
   <div class="card">
     <h2>🔧 修理してほしい場所をえらぶ</h2>
     <div class="place-btns">${PLACES.map((p) => { const c = cnt[p.key]; return `<button class="place-btn" data-act="start" data-place="${p.key}"><span class="ic">${p.icon}</span><span class="nm">${p.label}</span>
-      <span class="sb">${c.open || c.doing ? (c.open ? `<span class="mark open">依頼中 ${c.open}</span>` : '') + (c.doing ? `<span class="mark doing">対応中 ${c.doing}</span>` : '') : '進行中の依頼なし'}</span></button>`; }).join('')}</div>
+      <span class="sb">${c.open || c.doing || c.temp ? (c.open ? `<span class="mark open">依頼中 ${c.open}</span>` : '') + (c.doing ? `<span class="mark doing">対応中 ${c.doing}</span>` : '') + (c.temp ? `<span class="mark temp">応急 ${c.temp}</span>` : '') : '進行中の依頼なし'}</span></button>`; }).join('')}</div>
   </div>
   <div class="card send-card ${n ? 'has' : ''}">
     <h2>📤 送信</h2>
@@ -188,7 +189,7 @@ function homeHtml() {
   </div>
   <div class="card">
     <h2>📊 いまの修理の状況</h2>
-    <div class="now"><span class="mark open">依頼中<b>${tot.open}</b>件</span><span class="mark doing">対応中<b>${tot.doing}</b>件</span>${urgent ? `<span class="prio p-now" id="urgent-n">🚨 うち緊急 ${urgent}件</span>` : ''}</div>
+    <div class="now"><span class="mark open">依頼中<b>${tot.open}</b>件</span><span class="mark doing">対応中<b>${tot.doing}</b>件</span>${tot.temp ? `<span class="mark temp" id="temp-n">応急処置終了<b>${tot.temp}</b>件</span>` : ''}${urgent ? `<span class="prio p-now" id="urgent-n">🚨 うち緊急 ${urgent}件</span>` : ''}</div>
     <button class="btn outline" data-act="goto-board">進捗を見る（受け取り・修理完了はこちら）</button>
   </div>`;
 }
@@ -266,34 +267,48 @@ function saveEntry() {
 }
 
 // ---------- 修理依頼のカード（進捗・履歴・くわしい内容で共通） ----------
+/** 状態を進めるボタン。対応中は「修理完了／応急処置終了」、応急処置終了は「修理完了／一旦終了」の2つが並ぶ */
+const STEP_BTN = {
+  accept: ['accept', '🔧 修理依頼を受け取る'],
+  done: ['green', '✅ 修理完了にする'],
+  temp: ['temp', '△ 応急処置終了<small>（不完全）</small>'],
+  close: ['closed', '△ 一旦終了<small>（不完全のまま）</small>'],
+};
+const NEXT_STEPS = { open: ['accept'], doing: ['done', 'temp'], temp: ['done', 'close'], closed: ['done'] };
+const stepBtn = (kind, id) => `<button class="btn ${STEP_BTN[kind][0]}" data-act="${kind}" data-id="${id}">${STEP_BTN[kind][1]}</button>`;
+const STEP_TEXT = { accept: ['doing', '🔧', 'が受け取り'], temp: ['temp', '△', 'が応急処置終了（不完全）'], done: ['done', '✅', 'が修理完了'], close: ['closed', '△', 'が一旦終了にした（不完全のまま）'] };
 function ticketHtml(t, unsent, actions = true) {
   const p = placeOf(t.place); const id = esc(t.id);
   const un = (e) => (unsent.has(e.id) ? ' <span class="tagb un">未送信</span>' : '');
   const memo = (e) => (e.memo ? `<div class="mm">📝 ${esc(e.memo)}</div>` : '');
-  const steps = t.steps.map((e) => (e.type === 'accept' ? `<div class="step doing">🔧 <b>${esc(e.name)}</b> が受け取り　<span class="dt">${dt(e.ts)}</span>${un(e)}${memo(e)}</div>`
-    : e.type === 'done' ? `<div class="step done">✅ <b>${esc(e.name)}</b> が修理完了　<span class="dt">${dt(e.ts)}</span>${un(e)}${memo(e)}</div>`
-    : `<div class="step note">📝 ${e.name ? `<b>${esc(e.name)}</b>　` : ''}<span class="dt">${dt(e.ts)}</span>${un(e)}<div class="mm">${esc(e.memo)}</div></div>`)).join('');
-  const main = t.status === 'open' ? `<button class="btn accept" data-act="accept" data-id="${id}">🔧 修理依頼を受け取る</button>`
-    : t.status === 'doing' ? `<button class="btn green" data-act="done" data-id="${id}">✅ 修理完了にする</button>` : '';
+  const steps = t.steps.map((e) => { const s = STEP_TEXT[e.type];
+    return s ? `<div class="step ${s[0]}">${s[1]} <b>${esc(e.name)}</b> ${s[2]}　<span class="dt">${dt(e.ts)}</span>${un(e)}${memo(e)}</div>`
+      : `<div class="step note">📝 ${e.name ? `<b>${esc(e.name)}</b>　` : ''}<span class="dt">${dt(e.ts)}</span>${un(e)}<div class="mm">${esc(e.memo)}</div></div>`; }).join('');
+  const next = t.status === 'closed' ? [] : NEXT_STEPS[t.status] || [];          // 一旦終了のあとの「修理完了」は、くわしい内容の中から
+  const main = next.map((k) => stepBtn(k, id)).join('');
   return `<div class="tk ${t.status}" data-tk="${id}">
     <div class="top"><span class="mark ${t.status}">${MARK[t.status]}</span><span class="pl">${p.icon} ${p.label}</span>${prioHtml(t)}<span class="dt">${dt(t.req.ts)} 依頼</span>${un(t.req)}</div>
     <div class="detail">${esc(t.req.detail)}</div>
     ${t.req.name ? `<div class="meta">依頼した人：${esc(t.req.name)}</div>` : ''}
     ${steps}
     ${t.cancel ? `<div class="step cancel">🗑 この依頼は取り消されました　<span class="dt">${dt(t.cancel.ts)}</span>${un(t.cancel)}${memo(t.cancel)}</div>` : ''}
-    ${actions && t.status !== 'cancel' ? `<div class="acts">${main}<button class="sbtn" data-act="ticket" data-id="${id}">${main ? 'メモ・取消' : '📝 メモを足す・くわしく'}</button></div>` : ''}
+    ${t.unknown ? '<div class="step newer">ℹ️ この依頼には、新しい版のアプリで入力された記録があります。<b>アプリを更新</b>すると表示されます（右上の ⟳ を押すか、開き直してください）</div>' : ''}
+    ${actions && t.status !== 'cancel' ? `<div class="acts${next.length > 1 ? ' two' : ''}">${main}<button class="sbtn" data-act="ticket" data-id="${id}">${main ? 'メモ・取消' : '📝 メモを足す・くわしく'}</button></div>` : ''}
   </div>`;
 }
 /** くわしい内容（メモを足す・取り消すなどはここから） */
 function showTicket(id) {
   const t = derived().byId.get(id); if (!t) return; const i = esc(t.id);
+  const undo = (kind, label) => `<button class="btn secondary" data-act="undo" data-kind="${kind}" data-id="${i}">↩ ${label}</button>`;
+  const backDone = t.close ? '一旦終了' : t.temp ? '応急処置終了' : t.accept ? '対応中' : '依頼中';       // 修理完了を取り消したあとの状態
   openSheet(`<h2>修理依頼のくわしい内容</h2>
     ${ticketHtml(t, unsentIds(), false)}
-    ${t.status === 'open' ? `<button class="btn accept" data-act="accept" data-id="${i}">🔧 修理依頼を受け取る</button>` : ''}
-    ${t.status === 'doing' ? `<button class="btn green" data-act="done" data-id="${i}">✅ 修理完了にする</button>` : ''}
+    ${(NEXT_STEPS[t.status] || []).map((k) => stepBtn(k, i)).join('')}
     ${t.status !== 'cancel' ? `<button class="btn outline" data-act="note" data-id="${i}">📝 メモを足す</button>` : ''}
-    ${t.status === 'doing' ? `<button class="btn secondary" data-act="undo" data-kind="accept" data-id="${i}">↩ 受け取りを取り消す（依頼中にもどす）</button>` : ''}
-    ${t.status === 'done' ? `<button class="btn secondary" data-act="undo" data-kind="done" data-id="${i}">↩ 修理完了を取り消す（${t.accept ? '対応中' : '依頼中'}にもどす）</button>` : ''}
+    ${t.status === 'doing' ? undo('accept', '受け取りを取り消す（依頼中にもどす）') : ''}
+    ${t.status === 'temp' ? undo('temp', '応急処置終了を取り消す（対応中にもどす）') : ''}
+    ${t.status === 'closed' ? undo('close', '一旦終了を取り消す（応急処置終了にもどす）') : ''}
+    ${t.status === 'done' ? undo('done', `修理完了を取り消す（${backDone}にもどす）`) : ''}
     ${t.status === 'open' || t.status === 'doing' ? `<button class="btn secondary red" data-act="cancel" data-id="${i}">🗑 この依頼を取り消す（まちがえたとき）</button>` : ''}
     <button class="btn secondary" data-act="close-sheet">閉じる</button>`);
 }
@@ -301,12 +316,21 @@ function showTicket(id) {
 // ---------- ボタンを押したときのシート（名前とメモ。メモは書かなくてもよい） ----------
 const ACTS = {
   accept: { from: ['open'], title: '🔧 修理依頼を受け取る', role: 'repair', nameLabel: '受け取る人の名前', nameReq: true, memoPh: '例：午後に見に行きます／部品を注文します', btn: '🔧 受け取る（対応中にする）', cls: 'accept', ok: '受け取りました（対応中になりました）' },
-  done: { from: ['doing'], title: '✅ 修理完了にする', role: 'repair', nameLabel: '修理した人の名前', nameReq: true, memoPh: '例：パッキンを交換しました', btn: '✅ 修理完了にする', cls: 'green', ok: '修理完了にしました' },
-  note: { from: ['open', 'doing', 'done'], title: '📝 メモを足す', role: null, nameLabel: '名前', memoReq: true, memoPh: '例：部品が届くのは来週です', btn: '📝 メモを足す', cls: '', ok: 'メモを足しました' },
+  done: { from: ['doing', 'temp', 'closed'], title: '✅ 修理完了にする', role: 'repair', nameLabel: '修理した人の名前', nameReq: true, memoPh: '例：パッキンを交換しました', btn: '✅ 修理完了にする', cls: 'green', ok: '修理完了にしました' },
+  temp: { from: ['doing'], title: '△ 応急処置終了（不完全）', hint: 'とりあえず使えるが、まだ直しきっていないときに押します。あとで「修理完了にする」か「一旦終了」を押せます。',
+    role: 'repair', nameLabel: '応急処置をした人の名前', nameReq: true, memoLabel: 'いまの状態・残っていること', chips: ['パーツを手配中', 'とりあえず使える状態', '様子を見る'],
+    memoPh: '例：チェーンで吊って角度をつけた。根本の修理はパーツを発注して交換', btn: '△ 応急処置終了にする', cls: 'temp', ok: '応急処置終了（不完全）にしました' },
+  close: { from: ['temp'], title: '△ 一旦終了にする（不完全のまま）', hint: '応急処置のまま、この依頼は終わりにします。あとから「修理完了にする」も押せます。',
+    role: 'repair', nameLabel: '終了にする人の名前', nameReq: true, memoPh: '例：パーツが手に入らないので、このまま使う', btn: '△ 不完全のまま一旦終了にする', cls: 'closed', ok: '一旦終了（不完全）にしました' },
+  note: { from: ['open', 'doing', 'temp', 'done', 'closed'], title: '📝 メモを足す', role: null, nameLabel: '名前', memoReq: true, memoPh: '例：部品が届くのは来週です', btn: '📝 メモを足す', cls: '', ok: 'メモを足しました' },
   cancel: { from: ['open', 'doing'], title: '🗑 この依頼を取り消す', noName: true, memoLabel: '取り消す理由', memoPh: '例：まちがえて入力した／自分で直した', btn: '🗑 依頼を取り消す', cls: 'danger', ok: '依頼を取り消しました' },
   'undo-accept': { from: ['doing'], title: '↩ 受け取りを取り消す', noName: true, memoPh: '例：まちがえて押した', btn: '↩ 受け取りを取り消す（依頼中にもどす）', cls: '', ok: '受け取りを取り消しました（依頼中にもどりました）' },
+  'undo-temp': { from: ['temp'], title: '↩ 応急処置終了を取り消す', noName: true, memoPh: '例：まちがえて押した', btn: '↩ 応急処置終了を取り消す（対応中にもどす）', cls: '', ok: '応急処置終了を取り消しました（対応中にもどりました）' },
+  'undo-close': { from: ['closed'], title: '↩ 一旦終了を取り消す', noName: true, memoPh: '例：パーツが届いたので続きをする', btn: '↩ 一旦終了を取り消す（応急処置終了にもどす）', cls: '', ok: '一旦終了を取り消しました（応急処置終了にもどりました）' },
   'undo-done': { from: ['done'], title: '↩ 修理完了を取り消す', noName: true, memoPh: '例：また同じところが壊れた／まちがえて押した', btn: '↩ 修理完了を取り消す', cls: '', ok: '修理完了を取り消しました' },
 };
+/** 取り消すときに「取消」の記録を付ける相手（その依頼の、有効な記録ぜんぶ） */
+const UNDO_LIST = { 'undo-accept': 'accepts', 'undo-temp': 'temps', 'undo-close': 'closes', 'undo-done': 'dones' };
 /** 状態が合っているか（同期で、ほかの人が先にボタンを押していることがある） */
 function actTicket(kind, id) {
   const t = derived().byId.get(id); const a = ACTS[kind];
@@ -325,9 +349,11 @@ function renderAct() {
   const p = placeOf(t.place); const keep = S; const body = $('#sheet .sheet-body'); const y = sheetOpen() ? body.scrollTop : 0;
   const opt = '<span class="opt">書かなくてもOK</span>';
   openSheet(`<h2>${a.title}</h2>
+    ${a.hint ? `<p class="note" style="margin:-4px 0 10px">${a.hint}</p>` : ''}
     <div class="tksum"><b>${p.icon} ${p.label}</b>　${prioHtml(t)} <span class="dt">${dt(t.req.ts)} 依頼</span><br>${esc(t.req.detail)}</div>
     ${a.noName ? '' : `<div class="sublabel">${a.nameLabel}${a.nameReq ? '' : opt}</div>${nameHtml(a.role, S, 'a')}`}
     <div class="sublabel">${a.memoLabel || 'メモ'}${a.memoReq ? '' : opt}</div>
+    ${a.chips ? `<div class="chips">${a.chips.map((c) => `<button class="chip" data-act="memo-chip" data-v="${esc(c)}">＋ ${esc(c)}</button>`).join('')}</div>` : ''}
     <textarea class="inp" id="a-memo" data-f="memo" rows="3" maxlength="300" placeholder="${esc(a.memoPh)}">${esc(S.memo)}</textarea>
     ${S.err ? `<div class="errmsg" id="a-err" style="margin:10px 0 0">⚠️ ${esc(S.err)}</div>` : ''}
     <button class="btn ${a.cls}" id="act-btn" data-act="act-go">${a.btn}</button>
@@ -342,8 +368,7 @@ function actGo() {
   if (a.memoReq && !memo) { S.err = 'メモを書いてください'; renderAct(); return; }
   const ev = (type, ref) => { const x = { type, ref }; if (name) x.name = name; if (memo) x.memo = memo; return x; };
   const list = kind === 'cancel' ? [ev('void', t.id)]
-    : kind === 'undo-accept' ? t.accepts.map((x) => ev('void', x.id))
-    : kind === 'undo-done' ? t.dones.map((x) => ev('void', x.id))
+    : UNDO_LIST[kind] ? t[UNDO_LIST[kind]].map((x) => ev('void', x.id))
     : [ev(kind, t.id)];
   try { addEvents(list); }
   catch (e) { console.error(e); S.err = SAVE_FAIL_MSG; renderAct(); return; }
@@ -351,7 +376,7 @@ function actGo() {
   closeSheet(); rerenderKeep(); toast(a.ok, 3000);
 }
 
-// ---------- タブ：進捗（各舎の件数と、依頼中・対応中・修理完了の一覧） ----------
+// ---------- タブ：進捗（各舎の件数と、依頼中・対応中・応急処置終了・修理完了の一覧） ----------
 function boardHtml() {
   const { tickets } = derived(); const now = Date.now(); const cnt = countsByPlace(tickets, now); const unsent = unsentIds();
   const f = placeOf(state.boardPlace) ? state.boardPlace : ''; const from = now - DONE_DAYS * 86400e3; const SHOW_DONE = 20;
@@ -359,7 +384,9 @@ function boardHtml() {
   // 依頼中・対応中は急ぎの順（すぐに → ○日まで（早い日から）→ 指定なし → 時間ができたとき）。同じなら新しい順
   const open = list.filter((t) => t.status === 'open').sort((a, b) => cmpUrgency(a, b) || b.req.ts - a.req.ts);
   const doing = list.filter((t) => t.status === 'doing').sort((a, b) => cmpUrgency(a, b) || b.accept.ts - a.accept.ts);
-  const done = list.filter((t) => t.status === 'done' && t.done.ts >= from).sort((a, b) => b.done.ts - a.done.ts);
+  const temp = list.filter((t) => t.status === 'temp').sort((a, b) => b.temp.ts - a.temp.ts);
+  // 終わったもの＝修理完了と、一旦終了（不完全）。新しく終わった順
+  const done = list.filter((t) => t.finished && t.finished.ts >= from).sort((a, b) => b.finished.ts - a.finished.ts);
   const c = (k, label, n) => `<span class="c ${n ? k : 'zero'}">${label}<b>${n}</b></span>`;
   const sec = (key, arr, sub, empty, more = '') => `<div class="card" id="sec-${key}">
     <h2><span class="mark ${key}">${MARK[key]}</span><span class="opt">${sub}</span><span class="opt">${arr.length}件</span></h2>
@@ -367,15 +394,16 @@ function boardHtml() {
   return `<div class="card">
     <h2>📊 各舎の修理の進みぐあい${f ? `<span class="opt">${placeOf(f).label}だけ表示中</span>` : ''}</h2>
     <div class="pgrid">${PLACES.map((p) => `<button class="pcell ${f === p.key ? 'sel' : ''}" data-act="board" data-place="${p.key}"><span class="pn">${p.label}</span>
-      ${c('open', '依頼中', cnt[p.key].open)}${c('doing', '対応中', cnt[p.key].doing)}${c('done', '完了', cnt[p.key].done)}</button>`).join('')}</div>
+      ${c('open', '依頼中', cnt[p.key].open)}${c('doing', '対応中', cnt[p.key].doing)}${c('temp', '応急', cnt[p.key].temp)}${c('done', '完了', cnt[p.key].done)}</button>`).join('')}</div>
     ${f ? '<button class="pick sub" data-act="board" data-place="">すべての場所を表示する</button>' : ''}
-    <p class="note" style="margin-top:10px">場所を押すと、その場所の依頼だけを表示します。完了は最近${DONE_DAYS}日の件数です。<br>
+    <p class="note" style="margin-top:10px">場所を押すと、その場所の依頼だけを表示します。「応急」は応急処置終了（不完全）の件数、「完了」は最近${DONE_DAYS}日に終わった件数（一旦終了もふくむ）です。<br>
     依頼中・対応中は、急ぎのものが上に並びます。<br>
     ${connected() ? '全員の依頼が自動で集まります（右上の ⟳ で今すぐ更新）。' : '※まだ共有されていないので、この端末で入力した分だけが表示されます。'}</p>
   </div>
   ${sec('open', open, 'まだ受け取られていない依頼', '依頼中のものはありません。')}
   ${sec('doing', doing, '受け取って、修理しているところ', '対応中のものはありません。')}
-  ${sec('done', done.slice(0, SHOW_DONE), `最近${DONE_DAYS}日`, `最近${DONE_DAYS}日に完了したものはありません。`, done.length > SHOW_DONE ? `<p class="note" style="margin-top:10px">ほか ${done.length - SHOW_DONE}件 は「履歴」で見られます。</p>` : '')}`;
+  ${sec('temp', temp, 'とりあえず使える・直しきってはいない', '応急処置終了（不完全）のものはありません。')}
+  ${sec('done', done.slice(0, SHOW_DONE), `一旦終了（不完全）もここ・最近${DONE_DAYS}日`, `最近${DONE_DAYS}日に終わったものはありません。`, done.length > SHOW_DONE ? `<p class="note" style="margin-top:10px">ほか ${done.length - SHOW_DONE}件 は「履歴」で見られます。</p>` : '')}`;
 }
 
 // ---------- タブ：履歴（全部の依頼。取り消したものも残る） ----------
@@ -503,6 +531,9 @@ const ACT = {
   ticket: (d) => showTicket(d.id),
   accept: (d) => openAct('accept', d.id),
   done: (d) => openAct('done', d.id),
+  temp: (d) => openAct('temp', d.id),
+  close: (d) => openAct('close', d.id),
+  'memo-chip': (d) => { if (!S) return; const cur = String(S.memo || '').trim(); if (!cur.includes(d.v)) S.memo = cur ? cur + '。' + d.v : d.v; S.err = ''; renderAct(); },
   note: (d) => openAct('note', d.id),
   cancel: (d) => openAct('cancel', d.id),
   undo: (d) => openAct('undo-' + d.kind, d.id),
@@ -735,6 +766,7 @@ async function syncNow(manual, quiet) {
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);
     else if (!manual && newReq && !firstSync) toast(newUrgent ? `🚨 緊急の修理依頼が ${newUrgent}件 届きました${newReq > newUrgent ? `（ほか ${newReq - newUrgent}件）` : ''}` : `🔧 新しい修理依頼が ${newReq}件 届きました`, newUrgent ? 6000 : 4000);
     if (got || sharedChanged) refreshView();        // 変化があったときだけ描き直す（入力中は邪魔しない）
+    if (got && derived().tickets.some((t) => t.unknown)) checkAppUpdate();      // 新しい版の記録が届いた：アプリの更新が出ていないか確かめる
     return errors.length === 0 && state.sync.status === 'ok';
   } catch (e) {
     console.warn('同期できませんでした', e);
