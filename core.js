@@ -36,7 +36,7 @@
   /** 名前の選択肢の種類。repair＝修理を受け取る人・修理した人、request＝依頼する人（空なら入力欄だけ） */
   const NAME_ROLES = [{ key: 'repair', label: '修理を受け取る人' }, { key: 'request', label: '依頼する人' }];
   const DONE_DAYS = 30;                 // 進捗に「修理完了」を出しておく日数
-  const MAX_DETAIL = 500, MAX_MEMO = 500, MAX_NAME = 50;
+  const MAX_DETAIL = 500, MAX_MEMO = 500, MAX_NAME = 50, MAX_PURGED = 5000;
 
   const ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
   const isId = (v) => typeof v === 'string' && ID_RE.test(v);
@@ -129,7 +129,10 @@
     return value;
   }
 
-  /** 共有設定（名前の選択肢）。欠けている項目は空で補う */
+  /**
+   * 共有設定（名前の選択肢・消した記録）。欠けている項目は空で補う
+   *   purged: パソコンの tools/shuri_sync.py purge で消した依頼のID（練習で入れたものなど）。v1.0.3 から
+   */
   function validateShared(value) {
     const v = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
     const bad = (why) => { throw new Error('共有設定が不正です：' + why); };
@@ -141,9 +144,33 @@
     };
     const names = {}; const src = v.names && typeof v.names === 'object' ? v.names : {};
     for (const r of NAME_ROLES) names[r.key] = strList(src[r.key], MAX_NAME, r.label + 'の名前');
-    return { names, updatedAt: v.updatedAt == null ? 0 : (isInt(v.updatedAt) && v.updatedAt >= 0 ? v.updatedAt : bad('更新日時')) };
+    let purged = [];
+    if (v.purged != null) {
+      if (!Array.isArray(v.purged) || v.purged.length > MAX_PURGED || v.purged.some((x) => !isId(x))) bad('消した記録');
+      purged = [...new Set(v.purged)];
+    }
+    return { names, purged, updatedAt: v.updatedAt == null ? 0 : (isInt(v.updatedAt) && v.updatedAt >= 0 ? v.updatedAt : bad('更新日時')) };
   }
   const emptyShared = () => validateShared({});
+
+  /**
+   * 消す記録のID。指定したIDと、それを参照する記録（受け取り・メモ・取消など）を、参照をたどって全部集める
+   * （取消の取消のように何段でも。指定したIDが無くてもエラーにしない）
+   */
+  function purgeSet(events, ids) {
+    const drop = new Set(ids || []); if (!drop.size) return drop;
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const e of events) if (!drop.has(e.id) && e.ref != null && drop.has(e.ref)) { drop.add(e.id); grew = true; }
+    }
+    return drop;
+  }
+  /** 記録から、消した依頼とそれにつながる記録を除く。新しい配列と除いた件数を返す（元の配列は変更しない） */
+  function purgeEvents(events, ids) {
+    const drop = purgeSet(events, ids); if (!drop.size) return { events, removed: 0 };
+    const kept = events.filter((e) => !drop.has(e.id));
+    return { events: kept.length === events.length ? events : kept, removed: events.length - kept.length };
+  }
 
   /** 全端末で同じ順になる並べ方（時刻→ID） */
   const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -237,6 +264,6 @@
   const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 
   return { PLACES, STATUS_KEYS, STATUS_LABEL, STEP_LIST, NAME_ROLES, PRIOS, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
-    placeOf, placeLabel, prioOf, dateOK, ymd, dueChoices, prioLabel, dueState, prioRank, cmpUrgency, fingerprint, validateEvents, validateShared, emptyShared,
+    placeOf, placeLabel, prioOf, dateOK, ymd, dueChoices, prioLabel, dueState, prioRank, cmpUrgency, fingerprint, validateEvents, validateShared, emptyShared, purgeSet, purgeEvents,
     orderEvents, mergeEvents, voidedSet, buildTickets, countsByPlace, toRows, buildCsv, fmtStamp, apiArg, b64url, unb64url };
 });

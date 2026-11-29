@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.2
+/* 修理完了アプリ  v1.0.3
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -8,6 +8,7 @@
  *   ・名前の選択肢は shared.json（パソコンの tools/shuri_sync.py で更新）。このファイルには名前を書かない
  * - 共通ロジックは core.js（検証・統合・依頼の状態・CSV）。このファイルは画面と保存・同期の制御
  *
+ * v1.0.3（2026-11-29）練習の記録などを消せるようにした（パソコンの tools/shuri_sync.py purge → shared.json の purged。全員のスマホから消える）
  * v1.0.2（2026-11-25）対応中と修理完了の間に「応急処置終了（不完全）」を追加。そこから「修理完了」か「一旦終了（不完全のまま）」を押す
  * v1.0.1（2026-11-24）依頼に「いつまでに」を追加：すぐに（緊急）／○日まで（日にちだけ選ぶ）／時間ができたとき。進捗は急ぎの順に並ぶ
  * v1.0.0（2026-11-23）最初の版。Excel「修理完了アプリ」シートのとおり
@@ -15,10 +16,10 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
-  buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency } = C;
+  buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency, purgeEvents } = C;
 const LS = { events: 'sr_events', cfg: 'sr_cfg', device: 'sr_device', shared: 'sr_shared', revs: 'sr_revs', sent: 'sr_sent', dismiss: 'sr_dismiss', quarantine: 'sr_quarantine' };
 const HASH_KEY = 'shuri';                       // 招待リンクの目印（#shuri=…）。在庫アプリ（#setup=…）・洗浄アプリ（#senjo=…）と取り違えないよう別の名前
 const DIR = '/records', SHARED_FILE = '/shared.json';
@@ -71,14 +72,27 @@ state.cfg.dropbox = Object.assign({}, DBX_DEFAULT, state.cfg.dropbox || {});
     if (bad.length) { try { writeLS(LS.quarantine, load(LS.quarantine, []).concat(bad).slice(-200)); } catch (e2) { } }
   }
 }
-try { state.shared = validateShared(load(LS.shared, {})); } catch (e) { state.shared = emptyShared(); }
+{
+  const rawShared = load(LS.shared, {});
+  try { state.shared = validateShared(rawShared); } catch (e) { state.shared = emptyShared(); }
+  // v1.0.2 以前が保存した共有設定には「消した記録」が入っていない。次の同期で shared.json を取り込み直させる
+  if (!rawShared || !Array.isArray(rawShared.purged)) for (const k of Object.keys(state.revs)) if (/\/shared\.json$/i.test(k)) delete state.revs[k];
+}
+/** 消した記録（共有設定の purged。練習で入れたものなど）を、この端末の記録から除く。除いた件数を返す。保存に失敗したら例外 */
+function applyPurge() {
+  const m = purgeEvents(state.events, state.shared.purged);
+  if (!m.removed) return 0;
+  writeLS(LS.events, m.events); state.events = m.events;
+  return m.removed;
+}
+try { applyPurge(); } catch (e) { console.warn('消した記録を端末から除けませんでした', e); }
 
 const persistMeta = () => { save(LS.cfg, state.cfg); save(LS.revs, state.revs); save(LS.sent, state.sent); try { syncAddressBar(); } catch (e) { } };
 
 /** 別タブなどが先に保存した記録を取り込んでから書く（上書き事故の防止） */
 function reloadEventsFromStorage() {
   let stored; try { stored = validateEvents(load(LS.events, [])); } catch (e) { return 0; }
-  const m = mergeEvents(state.events, stored);
+  const m = mergeEvents(state.events, purgeEvents(stored, state.shared.purged).events);
   if (m.added) state.events = m.events;
   return m.added;
 }
@@ -95,7 +109,8 @@ const openCount = () => derived().tickets.filter((t) => t.status === 'open').len
 const connected = () => !!state.cfg.dropbox.refreshToken;
 const basePath = () => String(state.cfg.dropbox.basePath || '').replace(/\/+$/, '');
 const ownEvents = () => orderEvents(state.events.filter((e) => e.dev === deviceId));
-const eventsPending = () => { const own = ownEvents(); return own.length > 0 && (fingerprint(JSON.stringify(own)) !== state.sent.fp || state.sent.base !== basePath()); };
+/** 送るものがあるか。記録が消されて自分の分が0件になったときも、空のファイルを送り直す */
+const eventsPending = () => { const own = ownEvents(); if (!own.length && !(state.sent.ids || []).length) return false; return fingerprint(JSON.stringify(own)) !== state.sent.fp || state.sent.base !== basePath(); };
 function unsentIds() {
   const own = state.events.filter((e) => e.dev === deviceId);
   if (!connected() || state.sent.base !== basePath()) return new Set(own.map((e) => e.id));
@@ -716,17 +731,32 @@ async function syncNow(manual, quiet) {
   if (navigator.onLine === false) { setSync('off'); return false; }
   const firstSync = !state.sync.last;             // 開いた直後の取り込みでは「新しい依頼が届きました」を出さない
   state.sync.busy = true; setSync('busy');
-  const errors = []; let got = 0, newReq = 0, newUrgent = 0, sharedChanged = false;
+  const errors = []; let got = 0, newReq = 0, newUrgent = 0, sharedChanged = false, purged = 0;
   try {
     const base = basePath();
     reloadEventsFromStorage();
+    // 0) 共有設定（名前の選択肢・消した記録）。読むだけ。更新はパソコンのツールから。消した記録は、取り込み・送信の前に除く
+    const sharedPath = (base + SHARED_FILE).toLowerCase();
+    const meta = (await dbxList(base)).find((f) => f.path_lower === sharedPath);
+    if (meta && state.revs[sharedPath] !== meta.rev) {
+      try {
+        const dl = await net.download(sharedPath);
+        if (dl) {
+          const v = validateShared(JSON.parse(dl.text));
+          writeLS(LS.shared, v);                       // 同じ内容でも保存し直す（古い版が保存した形を新しい形にする）
+          if (JSON.stringify(v) !== JSON.stringify(state.shared)) { state.shared = v; sharedChanged = true; }
+          state.revs[sharedPath] = dl.rev;
+        }
+      } catch (e) { if (e instanceof NetError) throw e; errors.push(`shared.json: ${e.message}`); }
+    }
+    if (sharedChanged) purged = applyPurge();
     // 1) 他端末の記録を取り込む（変更のあったファイルだけ。全件検証して通ったものだけ反映し、rev は保存成功後に進める）
     const files = (await dbxList(base + DIR)).filter((f) => /\.json$/i.test(f.name));
     for (const f of files) {
       if (state.revs[f.path_lower] === f.rev) continue;
       try {
         const dl = await net.download(f.path_lower); if (!dl) continue;
-        const arr = validateEvents(JSON.parse(dl.text));
+        const arr = purgeEvents(validateEvents(JSON.parse(dl.text)), state.shared.purged).events;      // 消した記録は取り込まない
         const before = state.events.length;
         const m = mergeEvents(state.events, arr);
         if (m.added) {                                                    // 保存できてから反映
@@ -741,23 +771,10 @@ async function syncNow(manual, quiet) {
     const myPath = `${base}${DIR}/${deviceId}.json`;
     const remoteMine = files.find((f) => f.path_lower === myPath.toLowerCase());
     const own = ownEvents();
-    if (own.length && (eventsPending() || !remoteMine)) {
+    if ((own.length || (state.sent.ids || []).length) && (eventsPending() || !remoteMine)) {
       const text = JSON.stringify(own);
       const up = await net.upload(myPath, text);
       state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
-    }
-    // 3) 共有設定（名前の選択肢）。読むだけ。更新はパソコンのツールから
-    const sharedPath = (base + SHARED_FILE).toLowerCase();
-    const meta = (await dbxList(base)).find((f) => f.path_lower === sharedPath);
-    if (meta && state.revs[sharedPath] !== meta.rev) {
-      try {
-        const dl = await net.download(sharedPath);
-        if (dl) {
-          const v = validateShared(JSON.parse(dl.text));
-          if (JSON.stringify(v) !== JSON.stringify(state.shared)) { writeLS(LS.shared, v); state.shared = v; sharedChanged = true; }
-          state.revs[sharedPath] = dl.rev;
-        }
-      } catch (e) { if (e instanceof NetError) throw e; errors.push(`shared.json: ${e.message}`); }
     }
     persistMeta();
     if (errors.length) setSync('err', errors[0] + (errors.length > 1 ? ` 他${errors.length - 1}件` : ''));
@@ -765,6 +782,7 @@ async function syncNow(manual, quiet) {
     else setSync('ok');
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);
     else if (!manual && newReq && !firstSync) toast(newUrgent ? `🚨 緊急の修理依頼が ${newUrgent}件 届きました${newReq > newUrgent ? `（ほか ${newReq - newUrgent}件）` : ''}` : `🔧 新しい修理依頼が ${newReq}件 届きました`, newUrgent ? 6000 : 4000);
+    if (purged && !(manual && !quiet)) toast(`🗑 消された記録（練習など）${purged}件 を、この端末からも消しました`, 4000);
     if (got || sharedChanged) refreshView();        // 変化があったときだけ描き直す（入力中は邪魔しない）
     if (got && derived().tickets.some((t) => t.unknown)) checkAppUpdate();      // 新しい版の記録が届いた：アプリの更新が出ていないか確かめる
     return errors.length === 0 && state.sync.status === 'ok';
