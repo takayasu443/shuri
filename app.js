@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.3
+/* 修理完了アプリ  v1.0.4
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -8,6 +8,7 @@
  *   ・名前の選択肢は shared.json（パソコンの tools/shuri_sync.py で更新）。このファイルには名前を書かない
  * - 共通ロジックは core.js（検証・統合・依頼の状態・CSV）。このファイルは画面と保存・同期の制御
  *
+ * v1.0.4（2026-12-03）「いつまでに」に「部材が届き次第修理」を追加（○日まで と 時間ができたとき の間）。読めない記録があったら、アプリの更新が出ていないか確かめに行く
  * v1.0.3（2026-11-29）練習の記録などを消せるようにした（パソコンの tools/shuri_sync.py purge → shared.json の purged。全員のスマホから消える）
  * v1.0.2（2026-11-25）対応中と修理完了の間に「応急処置終了（不完全）」を追加。そこから「修理完了」か「一旦終了（不完全のまま）」を押す
  * v1.0.1（2026-11-24）依頼に「いつまでに」を追加：すぐに（緊急）／○日まで（日にちだけ選ぶ）／時間ができたとき。進捗は急ぎの順に並ぶ
@@ -16,7 +17,7 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
   buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency, purgeEvents } = C;
@@ -158,9 +159,10 @@ const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + pa
 const MARK = { open: '🆕 依頼中', doing: '🔧 対応中', temp: '△ 応急処置終了', done: '✅ 修理完了', closed: '△ 一旦終了（不完全）', cancel: '取消済み' };
 /** 「いつまでに」の札。進行中（依頼中・対応中）でなければ色を落とす。古い依頼（指定なし）は何も出さない */
 function prioHtml(t) {
-  const r = t.req; if (!r.prio) return '';
+  const r = t.req; if (!r.prio || !prioLabel(r, todayStr())) return '';           // 指定なし（古い版の依頼）・知らない prio は札なし
   const active = t.status === 'open' || t.status === 'doing'; const off = active ? '' : ' off';
   if (r.prio === 'now') return `<span class="prio p-now${off}">🚨 すぐに（緊急）</span>`;
+  if (r.prio === 'parts') return `<span class="prio p-parts${off}">📦 部材が届き次第修理</span>`;
   if (r.prio === 'free') return `<span class="prio p-free">🕒 時間ができたとき</span>`;
   const st = active ? dueState(r, todayStr()) : '';
   return `<span class="prio p-day ${st}${off}">📅 ${esc(prioLabel(r, todayStr()))}${st === 'over' ? '（期限すぎ）' : st === 'today' ? '（きょう）' : ''}</span>`;
@@ -248,6 +250,7 @@ function formHtml() {
       <button class="pick ${p('now')}" data-act="prio" data-v="now">🚨 すぐに（緊急）</button>
       <button class="pick ${p('day')}" data-act="prio" data-v="day">📅 ${D.prio === 'day' && D.due ? esc(prioLabel(D, todayStr())) : '○日まで（日にちをえらぶ）'}</button>
       ${D.prio === 'day' ? `<div class="duebox" id="duebox"><div class="sublabel">何日までに直してほしいですか</div>${dueGridHtml()}</div>` : ''}
+      <button class="pick ${p('parts')}" data-act="prio" data-v="parts">📦 部材が届き次第修理</button>
       <button class="pick ${p('free')}" data-act="prio" data-v="free">🕒 時間ができたとき</button>
     </div>
   </div>
@@ -777,7 +780,7 @@ async function syncNow(manual, quiet) {
       state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
     }
     persistMeta();
-    if (errors.length) setSync('err', errors[0] + (errors.length > 1 ? ` 他${errors.length - 1}件` : ''));
+    if (errors.length) { setSync('err', errors[0] + (errors.length > 1 ? ` 他${errors.length - 1}件` : '')); checkAppUpdate(); }   // 新しい版の記録かもしれないので、更新が出ていないか確かめる
     else if (eventsPending()) { setSync('pending'); scheduleSync(); }
     else setSync('ok');
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);

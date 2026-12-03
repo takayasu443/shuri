@@ -47,8 +47,12 @@
   const placeLabel = (k) => { const p = placeOf(k); return p ? p.label : String(k || ''); };
 
   // ---------- いつまでに（v1.0.1 で追加。それより前の依頼・古い版のスマホからの依頼には無い） ----------
-  /** prio: now＝すぐに（緊急）／day＝○日まで（due に YYYY-MM-DD。画面では日にちだけ選ぶ）／free＝時間ができたとき */
-  const PRIOS = [{ key: 'now', label: 'すぐに（緊急）', csv: 'すぐに（緊急）' }, { key: 'day', label: '○日まで', csv: '日にち指定' }, { key: 'free', label: '時間ができたとき', csv: '時間ができたとき' }];
+  /**
+   * prio: now＝すぐに（緊急）／day＝○日まで（due に YYYY-MM-DD。画面では日にちだけ選ぶ）／parts＝部材が届き次第修理（v1.0.4 で追加）／free＝時間ができたとき
+   * v1.0.4 から、この版が知らない prio（あとの版で足されたもの）が届いても同期をエラーにせず、札なし・「指定なし」の順で扱う
+   */
+  const PRIOS = [{ key: 'now', label: 'すぐに（緊急）', csv: 'すぐに（緊急）' }, { key: 'day', label: '○日まで', csv: '日にち指定' },
+    { key: 'parts', label: '部材が届き次第修理', csv: '部材が届き次第修理' }, { key: 'free', label: '時間ができたとき', csv: '時間ができたとき' }];
   const prioOf = (k) => PRIOS.find((p) => p.key === k) || null;
   const pad = (n) => String(n).padStart(2, '0');
   const ymd = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
@@ -70,18 +74,19 @@
     }
     return out;
   }
-  /** 依頼の「いつまでに」の表示。例: すぐに（緊急）／28日まで（今月でないときは 12/3まで）／時間ができたとき。無ければ '' */
+  /** 依頼の「いつまでに」の表示。例: すぐに（緊急）／28日まで（今月でないときは 12/3まで）／部材が届き次第修理／時間ができたとき。無い・知らないものは '' */
   function prioLabel(req, today) {
     if (!req || !req.prio) return '';
     if (req.prio !== 'day') { const p = prioOf(req.prio); return p ? p.label : ''; }
+    if (!dateOK(req.due)) return '';
     const other = !!today && req.due.slice(0, 7) !== today.slice(0, 7);
     return other ? (+req.due.slice(5, 7)) + '/' + (+req.due.slice(8)) + 'まで' : (+req.due.slice(8)) + '日まで';
   }
   /** 期限の状態（○日まで のときだけ）：over＝過ぎた／today＝きょうまで／''。today は YYYY-MM-DD */
   function dueState(req, today) { if (!req || req.prio !== 'day') return ''; return req.due < today ? 'over' : req.due === today ? 'today' : ''; }
-  /** 急ぎの順：すぐに（緊急）→ ○日まで（早い日から）→ 指定なし（古い版の依頼）→ 時間ができたとき。同じなら 0 */
-  const PRIO_RANK = { now: 0, day: 1, free: 3 };
-  const prioRank = (req) => (req && Object.prototype.hasOwnProperty.call(PRIO_RANK, req.prio) ? PRIO_RANK[req.prio] : 2);
+  /** 急ぎの順：すぐに（緊急）→ ○日まで（早い日から）→ 部材が届き次第修理 → 指定なし（古い版の依頼・知らない prio）→ 時間ができたとき。同じなら 0 */
+  const PRIO_RANK = { now: 0, day: 1, parts: 2, free: 4 };
+  const prioRank = (req) => (req && Object.prototype.hasOwnProperty.call(PRIO_RANK, req.prio) ? PRIO_RANK[req.prio] : 3);
   function cmpUrgency(a, b) {
     const ra = prioRank(a.req), rb = prioRank(b.req);
     if (ra !== rb) return ra - rb;
@@ -112,8 +117,9 @@
         if (!placeOf(e.place)) bad('場所');
         if (!isStr(e.detail, MAX_DETAIL) || !e.detail.trim()) bad('依頼の内容');
         name(false);
-        if (e.prio != null && !prioOf(e.prio)) bad('いつまでに');
-        if (e.prio === 'day' ? !dateOK(e.due) : e.due != null) bad('期限');
+        // 知らない prio（あとの版で足されたもの）は、名前の形が正しければ通す。期限は ○日まで のときだけ必ず要る
+        if (e.prio != null && !prioOf(e.prio) && !(typeof e.prio === 'string' && UNKNOWN_TYPE_RE.test(e.prio))) bad('いつまでに');
+        if (e.prio === 'day' ? !dateOK(e.due) : e.due != null && (e.prio == null || prioOf(e.prio) || !dateOK(e.due))) bad('期限');
       } else if (Object.prototype.hasOwnProperty.call(STEP_LIST, e.type)) {
         if (!isId(e.ref)) bad('依頼の参照先'); name(true); memo(false);
       } else if (e.type === 'note') {

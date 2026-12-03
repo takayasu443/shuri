@@ -96,6 +96,7 @@ h2 .opt,.sublabel .opt{font-size:12px;font-weight:normal;color:var(--muted);marg
 .prio.p-now{background:var(--danger);color:#fff}
 .prio.p-day{background:var(--orange-bg);color:#a84300;border-color:#ffcc80}
 .prio.p-day.over{background:var(--danger-bg);color:var(--danger);border-color:#ef9a9a}
+.prio.p-parts{background:#e0f2f1;color:#00695c;border-color:#80cbc4}
 .prio.p-free{background:#eceff1;color:#546e7a}
 .prio.off{background:#eceff1;color:var(--muted);border-color:transparent}
 .now .prio{font-size:15px;padding:6px 12px}
