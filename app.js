@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.5
+/* 修理完了アプリ  v1.0.6
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -17,7 +17,7 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
   buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency, purgeEvents } = C;
@@ -304,13 +304,16 @@ const STEP_BTN = {
 const NEXT_STEPS = { open: ['accept'], doing: ['done', 'temp'], temp: ['done', 'close'], closed: ['done'] };
 const stepBtn = (kind, id) => `<button class="btn ${STEP_BTN[kind][0]}" data-act="${kind}" data-id="${id}">${STEP_BTN[kind][1]}</button>`;
 const STEP_TEXT = { accept: ['doing', '🔧', 'が受け取り'], temp: ['temp', '△', 'が応急処置終了（不完全）'], done: ['done', '✅', 'が修理完了'], close: ['closed', '△', 'が一旦終了にした（不完全のまま）'] };
+const UNDO_TEXT = C.UNDO_TEXT;
 function ticketHtml(t, unsent, actions = true) {
   const p = placeOf(t.place); const id = esc(t.id);
   const un = (e) => (unsent.has(e.id) ? ' <span class="tagb un">未送信</span>' : '');
   const memo = (e) => (e.memo ? `<div class="mm">📝 ${esc(e.memo)}</div>` : '');
-  const steps = t.steps.map((e) => { const s = STEP_TEXT[e.type];
+  const step = (e) => { const s = STEP_TEXT[e.type];
     return s ? `<div class="step ${s[0]}">${s[1]} <b>${esc(e.name)}</b> ${s[2]}　<span class="dt">${dt(e.ts)}</span>${un(e)}${memo(e)}</div>`
-      : `<div class="step note">📝 ${e.name ? `<b>${esc(e.name)}</b>　` : ''}<span class="dt">${dt(e.ts)}</span>${un(e)}<div class="mm">${esc(e.memo)}</div></div>`; }).join('');
+      : `<div class="step note">📝 ${e.name ? `<b>${esc(e.name)}</b>　` : ''}<span class="dt">${dt(e.ts)}</span>${un(e)}<div class="mm">${esc(e.memo)}</div></div>`; };
+  const line = (e) => (e.type === 'undo' ? `<div class="step note">↩ ${UNDO_TEXT[e.of] || '記録'}を取り消した　<span class="dt">${dt(e.ts)}</span>${un(e)}${memo(e)}</div>` : step(e));
+  const steps = (t.undos.length ? C.orderEvents(t.steps.concat(t.undos)) : t.steps).map(line).join('');
   const next = t.status === 'closed' ? [] : NEXT_STEPS[t.status] || [];          // 一旦終了のあとの「修理完了」は、くわしい内容の中から
   const main = next.map((k) => stepBtn(k, id)).join('');
   return `<div class="tk ${t.status}" data-tk="${id}">
@@ -743,7 +746,7 @@ async function syncNow(manual, quiet) {
   if (navigator.onLine === false) { setSync('off'); return false; }
   const firstSync = !state.sync.last;             // 開いた直後の取り込みでは「新しい依頼が届きました」を出さない
   state.sync.busy = true; setSync('busy');
-  const errors = []; let got = 0, newReq = 0, newUrgent = 0, sharedChanged = false, purged = 0;
+  const errors = []; let got = 0, newReq = 0, newUrgent = 0, sharedChanged = false, sentNow = false, purged = 0;
   try {
     const base = basePath();
     reloadEventsFromStorage();
@@ -788,7 +791,7 @@ async function syncNow(manual, quiet) {
     if (!state.cfg.reread && (own.length || (state.sent.ids || []).length) && (eventsPending() || !remoteMine)) {
       const text = JSON.stringify(own);
       const up = await net.upload(myPath, text);
-      state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
+      state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base }; sentNow = true;
     }
     persistMeta();
     if (errors.length) { setSync('err', errors[0] + (errors.length > 1 ? ` 他${errors.length - 1}件` : '')); checkAppUpdate(); }   // 新しい版の記録かもしれないので、更新が出ていないか確かめる
@@ -797,7 +800,7 @@ async function syncNow(manual, quiet) {
     if (manual && !quiet) toast(errors.length ? '一部のファイルを取り込めませんでした：' + errors[0] : (got ? `他の端末の記録 ${got}件 を取り込みました` : (state.sync.status === 'pending' ? '送信待ちがあります。もう一度同期します' : '最新の状態です')), errors.length ? 6000 : 2400);
     else if (!manual && newReq && !firstSync) toast(newUrgent ? `🚨 緊急の修理依頼が ${newUrgent}件 届きました${newReq > newUrgent ? `（ほか ${newReq - newUrgent}件）` : ''}` : `🔧 新しい修理依頼が ${newReq}件 届きました`, newUrgent ? 6000 : 4000);
     if (purged && !(manual && !quiet)) toast(`🗑 消された記録（練習など）${purged}件 を、この端末からも消しました`, 4000);
-    if (got || sharedChanged) refreshView();        // 変化があったときだけ描き直す（入力中は邪魔しない）
+    if (got || sharedChanged || sentNow) refreshView();        // 変化があったとき・送り終えて「未送信」の札を外すときだけ描き直す（入力中は邪魔しない）
     if (got && derived().tickets.some((t) => t.unknown)) checkAppUpdate();      // 新しい版の記録が届いた：アプリの更新が出ていないか確かめる
     return errors.length === 0 && state.sync.status === 'ok';
   } catch (e) {
@@ -812,6 +815,12 @@ function startPolling() {
   if (!connected()) return;
   pollTimer = setInterval(() => { if (document.visibilityState === 'visible') syncNow(false); }, Math.max(10, state.cfg.pollSec) * 1000);
 }
+/** 開いたまま日付が変わったら、今日の日付で描き直す（入力中なら終わってから） */
+let shownDay = todayStr();
+function checkDay() { if (document.visibilityState === 'visible' && todayStr() !== shownDay) { shownDay = todayStr(); refreshView(); } }
+document.addEventListener('visibilitychange', checkDay);
+window.addEventListener('focus', checkDay);
+setInterval(checkDay, 60 * 1000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { syncNow(false); if (navigator.serviceWorker) navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => { }); } });
 window.addEventListener('online', () => syncNow(false));
 window.addEventListener('offline', () => { if (connected()) setSync('off'); });

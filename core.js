@@ -200,16 +200,17 @@
    *   accept・temp・done・close: それぞれ有効な記録のうち、いちばん早いもの（取り消されたものは数えない）
    *   steps: 有効な 受け取り・応急処置終了・メモ・修理完了・一旦終了 を時刻順に
    *   finished: 修理完了 または 一旦終了 になった記録（進捗の「最近○日」の判定に使う）
+   *   undos: 途中の取り消し（完了の取り消しなど）のうち、メモのあるもの。of＝取り消した記録の種類
    *   unknown: この版が知らない種類の記録の数（あとの版で足されたもの。0 でなければ「アプリを更新してください」と出す）
    */
   function buildTickets(events) {
     const ord = orderEvents(events); const voided = voidedSet(events);
-    const map = new Map(); const owner = new Map();
-    for (const e of ord) if (e.type === 'req') map.set(e.id, { id: e.id, req: e, place: e.place, cancel: null, accepts: [], temps: [], dones: [], closes: [], notes: [], steps: [], accept: null, temp: null, done: null, close: null, finished: null, unknown: 0, status: 'open', updated: e.ts });
+    const map = new Map(); const owner = new Map(); const types = new Map();
+    for (const e of ord) if (e.type === 'req') map.set(e.id, { id: e.id, req: e, place: e.place, cancel: null, accepts: [], temps: [], dones: [], closes: [], notes: [], steps: [], undos: [], accept: null, temp: null, done: null, close: null, finished: null, unknown: 0, status: 'open', updated: e.ts });
     for (const e of ord) {
       if (e.type === 'req' || e.type === 'void') continue;
       const t = map.get(e.ref); if (!t) continue;               // 依頼がまだ届いていない（別の端末のファイル待ち）
-      owner.set(e.id, t);
+      owner.set(e.id, t); types.set(e.id, e.type);
       if (voided.has(e.id)) continue;
       const list = e.type === 'note' ? 'notes' : STEP_LIST[e.type];
       if (!list) { t.unknown++; continue; }                    // この版が知らない種類（あとの版の記録）。状態には使わない
@@ -220,6 +221,8 @@
       if (e.type !== 'void') continue;
       const t = map.get(e.ref) || owner.get(e.ref); if (!t) continue;
       if (map.has(e.ref) && !t.cancel) t.cancel = e;
+      // 途中の取り消しに書いたメモ。同じ操作で2件以上取り消したとき（2人が押していたとき）は1つにまとめる
+      if (!map.has(e.ref) && e.memo && !t.undos.some((u) => u.of === types.get(e.ref) && u.dev === e.dev && u.memo === e.memo && e.ts - u.ts < 1000)) t.undos.push({ id: e.id, ts: e.ts, dev: e.dev, type: 'undo', of: types.get(e.ref), memo: e.memo });
       if (e.ts > t.updated) t.updated = e.ts;
     }
     for (const t of map.values()) {
@@ -251,6 +254,7 @@
     if (/^[=+\-@\t\r]/.test(s) && isNaN(Number(s))) s = "'" + s;      // Excelで式として動かないようにする
     return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
+  const UNDO_TEXT = { accept: '受け取り', temp: '応急処置終了', close: '一旦終了', done: '修理完了' };
   function toRows(events) {
     return buildTickets(events).sort((a, b) => a.req.ts - b.req.ts || cmp(a.id, b.id)).map((t) => {
       const d = t.done; const pr = prioOf(t.req.prio);
@@ -258,7 +262,7 @@
       return [t.id, STATUS_LABEL[t.status], placeLabel(t.place), t.req.detail, pr ? pr.csv : '', t.req.prio === 'day' ? t.req.due : '', t.req.name || '', fmtStamp(t.req.ts),
         ...who(t.accept), ...who(t.temp), ...who(d), ...who(t.close),
         d ? Math.round((d.ts - t.req.ts) / 360000) / 10 : '',
-        t.notes.map((n) => fmtStamp(n.ts).slice(5, 16) + ' ' + (n.name ? n.name + '：' : '') + n.memo).join(' ／ '),
+        orderEvents(t.notes.concat(t.undos)).map((n) => fmtStamp(n.ts).slice(5, 16) + ' ' + (n.type === 'undo' ? (UNDO_TEXT[n.of] || '記録') + 'の取り消し：' : n.name ? n.name + '：' : '') + n.memo).join(' ／ '),
         t.cancel ? t.cancel.memo || '' : '', t.req.dev];
     });
   }
@@ -269,7 +273,7 @@
   const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 
-  return { PLACES, STATUS_KEYS, STATUS_LABEL, STEP_LIST, NAME_ROLES, PRIOS, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
+  return { PLACES, STATUS_KEYS, STATUS_LABEL, STEP_LIST, NAME_ROLES, PRIOS, UNDO_TEXT, DONE_DAYS, MAX_DETAIL, MAX_MEMO, MAX_NAME, ID_RE, CSV_HEAD,
     placeOf, placeLabel, prioOf, dateOK, ymd, dueChoices, prioLabel, dueState, prioRank, cmpUrgency, fingerprint, validateEvents, validateShared, emptyShared, purgeSet, purgeEvents,
     orderEvents, mergeEvents, voidedSet, buildTickets, countsByPlace, toRows, buildCsv, fmtStamp, apiArg, b64url, unb64url };
 });
