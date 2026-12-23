@@ -1,4 +1,4 @@
-/* 修理完了アプリ  v1.0.4
+/* 修理完了アプリ  v1.0.5
  * - 交配舎・分娩舎・離乳舎・肥育舎・別棟・その他 から修理依頼を出す
  * - 受け取った人が「修理依頼を受け取る」を押すと「対応中」、直した人が「修理完了にする」を押すと「修理完了」のマークが出る
  * - どのボタンを押すときも、書くことがあればメモを残せる
@@ -17,7 +17,7 @@
 (() => {
 'use strict';
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const C = window.SRCore;
 const { PLACES, STATUS_LABEL, NAME_ROLES, DONE_DAYS, fingerprint, validateEvents, validateShared, emptyShared, mergeEvents, orderEvents,
   buildTickets, countsByPlace, buildCsv, apiArg, b64url, unb64url, placeOf, dueChoices, prioLabel, dueState, cmpUrgency, purgeEvents } = C;
@@ -59,8 +59,14 @@ const state = {
 };
 state.cfg.dropbox = Object.assign({}, DBX_DEFAULT, state.cfg.dropbox || {});
 // 起動時の読み込み（壊れていても落ちないように検証つき。不正な記録だけ隔離して残りを使う）
+let eventsDamaged = false;      // 端末に保存した記録を読めなかった（一部でも）
 {
+  const text = (() => { try { return localStorage.getItem(LS.events); } catch (e) { return null; } })();
   const raw = load(LS.events, []);
+  if (text === null ? Object.keys(state.revs).length > 0 : !Array.isArray(load(LS.events, null))) {
+    eventsDamaged = true;
+    if (text) { try { writeLS(LS.quarantine, load(LS.quarantine, []).concat([{ at: Date.now(), why: '記録の全体を読めない', text }]).slice(-200)); } catch (e2) { } }
+  }
   try { state.events = validateEvents(raw); }
   catch (e) {
     console.warn('記録の一部を読めませんでした。不正な記録だけ隔離します', e);
@@ -70,9 +76,12 @@ state.cfg.dropbox = Object.assign({}, DBX_DEFAULT, state.cfg.dropbox || {});
       catch (err) { bad.push({ at: Date.now(), why: err.message, item: x }); }
     }
     state.events = good;
+    if (bad.length) eventsDamaged = true;
     if (bad.length) { try { writeLS(LS.quarantine, load(LS.quarantine, []).concat(bad).slice(-200)); } catch (e2) { } }
   }
 }
+// 壊れた記録のまま送ると、Dropbox にあるこの端末の記録を少ない内容で上書きしてしまう。全部読み直すまで送らない（読み直しは次の同期。通信できるまで覚えておく）
+if (eventsDamaged) { state.revs = {}; state.cfg.reread = true; save(LS.revs, state.revs); save(LS.cfg, state.cfg); }
 {
   const rawShared = load(LS.shared, {});
   try { state.shared = validateShared(rawShared); } catch (e) { state.shared = emptyShared(); }
@@ -774,7 +783,9 @@ async function syncNow(manual, quiet) {
     const myPath = `${base}${DIR}/${deviceId}.json`;
     const remoteMine = files.find((f) => f.path_lower === myPath.toLowerCase());
     const own = ownEvents();
-    if ((own.length || (state.sent.ids || []).length) && (eventsPending() || !remoteMine)) {
+    // 端末の記録が壊れていたときは、Dropbox にある自分の記録を読み直せるまで上書きしない
+    if (state.cfg.reread && (!remoteMine || state.revs[remoteMine.path_lower] === remoteMine.rev)) state.cfg.reread = false;
+    if (!state.cfg.reread && (own.length || (state.sent.ids || []).length) && (eventsPending() || !remoteMine)) {
       const text = JSON.stringify(own);
       const up = await net.upload(myPath, text);
       state.revs[myPath.toLowerCase()] = up.rev; state.sent = { fp: fingerprint(text), ids: own.map((e) => e.id), base };
